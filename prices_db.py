@@ -4,18 +4,15 @@ import sqlite3
 import tempfile
 import json
 from copy import copy
-from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
-from difflib import SequenceMatcher
 from pathlib import Path
 from xml.etree import ElementTree
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import Workbook, load_workbook
-from openpyxl.formula.translate import Translator
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -156,47 +153,14 @@ class ParsedPrice:
         return sum(len(group.items) for group in self.groups)
 
 
-@dataclass(frozen=True)
-class GroupSummary:
-    callback_id: int
-    merge_key: str
-    display_name: str
-    category_name: str
-    search_text: str
-    warehouse_counts: dict[str, int]
 
 
-@dataclass(frozen=True)
-class PriceTier:
-    cash: Decimal
-    cashless: Decimal
-    variant_count: int
 
 
-@dataclass(frozen=True)
-class GroupDetails:
-    summary: GroupSummary
-    tiers: tuple[PriceTier, ...]
-    unique_variants: int
 
 
-@dataclass(frozen=True)
-class VariantAvailability:
-    name: str
-    warehouses: tuple[str, ...]
-    warehouse_prices: dict[str, tuple[Decimal, Decimal]]
 
 
-@dataclass(frozen=True)
-class ItemSummary:
-    callback_id: int
-    name: str
-    group_name: str
-    category_name: str
-    warehouse_prices: dict[str, tuple[Decimal, Decimal]]
-    code: str = ""
-    folder_path: str = ""
-    folder_id: str = ""
 
 
 def price_header_indexes(headers: list[str]) -> tuple[int, int, int] | None:
@@ -548,238 +512,13 @@ class PricesDB:
                 (signature,),
             )
 
-    def group_summaries(self) -> list[GroupSummary]:
-        with closing(self._connect()) as connection, connection:
-            groups = connection.execute(
-                """SELECT g.id, g.merge_key, g.display_name, g.category_name, g.full_path,
-                          g.warehouse, COUNT(i.id) AS item_count,
-                          GROUP_CONCAT(i.name, ' ') AS item_names
-                   FROM price_groups g JOIN price_items i ON i.group_id = g.id
-                   WHERE g.warehouse = ?
-                   GROUP BY g.id ORDER BY g.position"""
-                , (PRICE_SOURCE,)
-            ).fetchall()
-        merged = {}
-        for row in groups:
-            key = row["merge_key"]
-            if key not in merged:
-                merged[key] = {
-                    "id": row["id"],
-                    "display": row["display_name"], "category": row["category_name"],
-                    "search": [], "counts": {},
-                }
-            aliases = ""
-            group_search_text = normalize_price_text(
-                f"{row['display_name']} {row['full_path']} {row['item_names'] or ''}"
-            )
-            if is_sp_position(row["full_path"]) and "dojo" in group_search_text.split():
-                aliases = " oggo"
-            merged[key]["search"].append(f"{row['full_path']} {row['item_names'] or ''}{aliases}")
-            merged[key]["counts"][row["warehouse"]] = row["item_count"]
-        return [
-            GroupSummary(value["id"], key, value["display"], value["category"], " ".join(value["search"]), value["counts"])
-            for key, value in merged.items()
-        ]
 
-    def search_groups(self, query: str, limit: int = 100) -> list[GroupSummary]:
-        query_norm = normalize_price_text(query)
-        query_tokens = query_norm.split()
-        if not query_tokens:
-            return []
-        category_intent = None
-        category_markers = (
-            (("жидкост",), "Жидкости"),
-            (("ароматизатор", "конструктор"), "Конструкторы и ароматизаторы"),
-            (("однораз",), "Одноразовые системы"),
-            (("картридж",), "Картриджи"),
-            (("электронн",), "Электронные системы"),
-        )
-        for markers, category in category_markers:
-            if any(any(token.startswith(marker) for marker in markers) for token in query_tokens):
-                category_intent = category
-                break
-        ranked = []
-        for group in self.group_summaries():
-            candidate = normalize_price_text(
-                f"{group.display_name} {group.category_name} {group.search_text}"
-            )
-            candidate_tokens = candidate.split()
-            scores = []
-            for token in query_tokens:
-                if token.isdigit():
-                    scores.append(1.0 if token in candidate_tokens else 0.0)
-                elif token in candidate_tokens:
-                    scores.append(1.0)
-                elif len(token) >= 5 and token in candidate:
-                    scores.append(0.92)
-                else:
-                    scores.append(max((SequenceMatcher(None, token, word).ratio() for word in candidate_tokens), default=0))
-            score = sum(scores) / len(scores)
-            token_matches = all(
-                value >= (1.0 if token.isdigit() else 0.72 if len(token) <= 4 else 0.58)
-                for token, value in zip(query_tokens, scores)
-            )
-            if token_matches and score >= 0.68:
-                exact_bonus = 0.15 if query_norm in normalize_price_text(group.display_name) else 0
-                category_bonus = 0.08 if category_intent == group.category_name else 0
-                ranked.append((score + exact_bonus + category_bonus, sum(group.warehouse_counts.values()), group))
-        ranked.sort(key=lambda value: (value[0], value[1]), reverse=True)
-        buckets = defaultdict(list)
-        for score, item_count, group in ranked:
-            buckets[group.category_name].append((score, item_count, group))
-        preferred_categories = (
-            "Жидкости",
-            "Одноразовые системы",
-            "Электронные системы",
-            "Картриджи",
-            "Конструкторы и ароматизаторы",
-        )
-        category_order = [category for category in preferred_categories if category in buckets]
-        category_order.extend(category for category in buckets if category not in category_order)
-        diversified = []
-        while any(buckets.values()):
-            for category in category_order:
-                if buckets[category]:
-                    diversified.append(buckets[category].pop(0)[2])
-                    if len(diversified) >= limit:
-                        return diversified
-        return diversified
 
-    def group_details(self, callback_id: int) -> GroupDetails | None:
-        summaries = {group.callback_id: group for group in self.group_summaries()}
-        summary = summaries.get(callback_id)
-        if not summary:
-            return None
-        merge_key = summary.merge_key
-        with closing(self._connect()) as connection, connection:
-            rows = connection.execute(
-                """SELECT i.code, i.name, i.cash, i.cashless
-                   FROM price_items i JOIN price_groups g ON g.id = i.group_id
-                   WHERE g.merge_key = ? AND g.warehouse = ?""",
-                (merge_key, PRICE_SOURCE),
-            ).fetchall()
-        tiers = defaultdict(set)
-        variants = set()
-        for row in rows:
-            identity = row["code"] or normalize_price_text(row["name"])
-            variants.add(identity)
-            tiers[(Decimal(row["cash"]), Decimal(row["cashless"]))].add(identity)
-        price_tiers = tuple(
-            PriceTier(cash, cashless, len(identities))
-            for (cash, cashless), identities in sorted(tiers.items())
-        )
-        return GroupDetails(summary, price_tiers, len(variants))
 
-    def group_variants(self, callback_id: int) -> tuple[GroupSummary, tuple[VariantAvailability, ...]] | None:
-        summaries = {group.callback_id: group for group in self.group_summaries()}
-        summary = summaries.get(callback_id)
-        if not summary:
-            return None
-        with closing(self._connect()) as connection, connection:
-            rows = connection.execute(
-                """SELECT g.warehouse, i.code, i.name, i.cash, i.cashless
-                   FROM price_items i JOIN price_groups g ON g.id = i.group_id
-                   WHERE g.merge_key = ? AND g.warehouse = ? ORDER BY i.position""",
-                (summary.merge_key, PRICE_SOURCE),
-            ).fetchall()
-        variants = {}
-        for row in rows:
-            identity = row["code"] or normalize_price_text(row["name"])
-            if identity not in variants:
-                # Здесь показывается конкретная товарная позиция, поэтому сохраняем
-                # полное название. Обрезание по " - " скрывало модель/объём у
-                # расходников и делало разные ценовые позиции неразличимыми.
-                variants[identity] = {"name": row["name"], "warehouses": set(), "prices": {}}
-            variants[identity]["warehouses"].add(row["warehouse"])
-            variants[identity]["prices"][row["warehouse"]] = (
-                Decimal(row["cash"]), Decimal(row["cashless"])
-            )
-        result = tuple(
-            VariantAvailability(value["name"], tuple(sorted(value["warehouses"])), value["prices"])
-            for value in sorted(variants.values(), key=lambda item: normalize_price_text(item["name"]))
-        )
-        return summary, result
 
-    def item_summaries(self) -> list[ItemSummary]:
-        with closing(self._connect()) as connection:
-            rows = connection.execute(
-                """SELECT i.id, i.code, i.name, i.cash, i.cashless,
-                          g.warehouse, g.display_name, g.category_name
-                   FROM price_items i JOIN price_groups g ON g.id = i.group_id
-                   WHERE g.warehouse = ?
-                   ORDER BY g.position, i.position"""
-                , (PRICE_SOURCE,)
-            ).fetchall()
-        merged = {}
-        for row in rows:
-            identity = row["code"] or normalize_price_text(row["name"])
-            if identity not in merged:
-                merged[identity] = {
-                    "id": row["id"], "name": row["name"], "group": row["display_name"],
-                    "category": row["category_name"], "prices": {}, "code": row["code"] or "",
-                }
-            merged[identity]["prices"][row["warehouse"]] = (
-                Decimal(row["cash"]), Decimal(row["cashless"])
-            )
-        return [
-            ItemSummary(
-                value["id"], value["name"], value["group"], value["category"],
-                value["prices"], value["code"],
-            )
-            for value in merged.values()
-        ]
 
-    def search_items(self, query: str, limit: int = 50) -> list[ItemSummary]:
-        query_norm = normalize_price_text(query)
-        tokens = query_norm.split()
-        if not tokens:
-            return []
-        ranked = []
-        for item in self.item_summaries():
-            candidate = normalize_price_text(item.name)
-            words = candidate.split()
-            scores = []
-            for token in tokens:
-                if token in words:
-                    scores.append(1.0)
-                elif token in candidate:
-                    scores.append(0.94)
-                elif token.isdigit():
-                    scores.append(0.0)
-                else:
-                    scores.append(max((SequenceMatcher(None, token, word).ratio() for word in words), default=0))
-            if all(score >= (0.82 if len(token) <= 2 else 0.68) for token, score in zip(tokens, scores)):
-                score = sum(scores) / len(scores)
-                exact_bonus = 0.2 if query_norm in candidate else 0
-                ranked.append((score + exact_bonus, -len(candidate), item))
-        ranked.sort(key=lambda value: (value[0], value[1]), reverse=True)
-        return [item for _, _, item in ranked[:limit]]
 
-    def item_details(self, callback_id: int) -> ItemSummary | None:
-        return next((item for item in self.item_summaries() if item.callback_id == callback_id), None)
 
-    def selection_availability(
-        self, callback_ids: list[int]
-    ) -> tuple[list[str], dict[str, set[str]]]:
-        summaries = {group.callback_id: group for group in self.group_summaries()}
-        merge_keys = list(dict.fromkeys(
-            summaries[value].merge_key for value in callback_ids if value in summaries
-        ))
-        if not merge_keys:
-            return [], {}
-        placeholders = ",".join("?" for _ in merge_keys)
-        with closing(self._connect()) as connection:
-            rows = connection.execute(
-                f"""SELECT g.warehouse, i.code, i.name
-                    FROM price_items i JOIN price_groups g ON g.id = i.group_id
-                    WHERE g.merge_key IN ({placeholders}) AND g.warehouse = ?""",
-                (*merge_keys, PRICE_SOURCE),
-            ).fetchall()
-        availability: dict[str, set[str]] = defaultdict(set)
-        for row in rows:
-            identity = row["code"] or normalize_price_text(row["name"])
-            availability[identity].add(row["warehouse"])
-        return merge_keys, dict(availability)
 
     def backup_to(self, destination: Path) -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -931,183 +670,6 @@ def generate_discounted_price(source: Path, destination: Path, percent: int = 10
     return changed
 
 
-def generate_selected_price(
-    source: Path,
-    destination: Path,
-    merge_keys: list[str],
-    availability: dict[str, set[str]],
-    discount: int = 0,
-) -> int:
-    """Filter the native common price while preserving its original workbook design."""
-    if discount not in (0, 10):
-        raise ValueError("Поддерживаются базовые цены или скидка 10%.")
-    if not merge_keys:
-        raise ValueError("В подборке нет доступных товарных групп.")
-    selected_keys = set(merge_keys)
-    workbook = load_workbook(source, data_only=False)
-    sheet = workbook.active
-    header_row = None
-    headers = None
-    for row_number, row in enumerate(sheet.iter_rows(min_row=1, max_row=30), 1):
-        normalized = [normalize_price_text(str(cell.value or "")) for cell in row]
-        if price_header_indexes(normalized):
-            header_row, headers = row_number, normalized
-            break
-    if not header_row or headers is None:
-        workbook.close()
-        raise ValueError("Не найдена строка заголовков прайса.")
-    name_zero, cash_zero, cashless_zero = price_header_indexes(headers)
-    name_col, cash_col, cashless_col = name_zero + 1, cash_zero + 1, cashless_zero + 1
-
-    keep_rows = [True] * (sheet.max_row + 1)
-    group_rows: list[int] = []
-    selected_group_rows: set[int] = set()
-    selected_item_rows: set[int] = set()
-    selected_identities: dict[int, str] = {}
-    current_path = None
-    current_group_row = None
-    first_group_row = None
-    last_item_row = None
-    for row_number in range(header_row + 1, sheet.max_row + 1):
-        first = str(sheet.cell(row_number, 1).value or "").strip()
-        name = str(sheet.cell(row_number, name_col).value or "").strip()
-        cash = to_decimal(sheet.cell(row_number, cash_col).value, allow_zero=True)
-        cashless = to_decimal(sheet.cell(row_number, cashless_col).value, allow_zero=True)
-        valid_prices = (
-            cash is not None
-            and cashless is not None
-            and (
-                (cash > 0 and cashless > 0)
-                or (is_sp_position(current_path or first, name) and (cash > 0 or cashless > 0))
-            )
-        )
-        if first and "/" in first and (not name or not valid_prices):
-            current_path = first
-            current_group_row = row_number
-            group_rows.append(row_number)
-            first_group_row = first_group_row or row_number
-            continue
-        if not current_path or not name or not valid_prices:
-            continue
-        last_item_row = row_number
-        category_key, _ = category_from_path(current_path)
-        if normalize_price_text(name).startswith("акция "):
-            clean_name = re.sub(r"^\s*АКЦИЯ\s+", "", name, flags=re.IGNORECASE)
-            base_name = clean_name.split(" - ", 1)[0].strip() if " - " in clean_name else clean_name
-            row_key, _ = group_identity(current_path, base_name, clean_name)
-        else:
-            row_key, _ = group_identity(current_path)
-        if row_key in selected_keys:
-            selected_item_rows.add(row_number)
-            code = str(sheet.cell(row_number, 1).value or "").strip()
-            comparable_name = re.sub(r"^\s*АКЦИЯ\s+", "", name, flags=re.IGNORECASE)
-            selected_identities[row_number] = code or normalize_price_text(comparable_name)
-            if current_group_row is not None:
-                selected_group_rows.add(current_group_row)
-
-    if not selected_item_rows or first_group_row is None or last_item_row is None:
-        workbook.close()
-        raise ValueError("Выбранные товары отсутствуют в исходном прайсе.")
-    for row_number in range(first_group_row, last_item_row + 1):
-        keep_rows[row_number] = row_number in selected_item_rows or row_number in selected_group_rows
-
-    original_max_row = sheet.max_row
-    formulas = {
-        (cell.row, cell.column): cell.value
-        for row in sheet.iter_rows()
-        for cell in row
-        if isinstance(cell.value, str) and cell.value.startswith("=") and keep_rows[cell.row]
-    }
-    original_dimensions = {index: copy(dimension) for index, dimension in sheet.row_dimensions.items()}
-    merged_ranges = [copy(cell_range) for cell_range in sheet.merged_cells.ranges]
-    anchored_objects = [*getattr(sheet, "_images", []), *getattr(sheet, "_charts", [])]
-    for cell_range in list(sheet.merged_cells.ranges):
-        sheet.unmerge_cells(str(cell_range))
-
-    row_map = {}
-    new_row = 0
-    for old_row in range(1, original_max_row + 1):
-        if keep_rows[old_row]:
-            new_row += 1
-            row_map[old_row] = new_row
-    remove_ranges = []
-    range_start = None
-    for row_number in range(1, original_max_row + 2):
-        remove = row_number <= original_max_row and not keep_rows[row_number]
-        if remove and range_start is None:
-            range_start = row_number
-        elif not remove and range_start is not None:
-            remove_ranges.append((range_start, row_number - range_start))
-            range_start = None
-    for start, amount in reversed(remove_ranges):
-        sheet.delete_rows(start, amount)
-
-    removed_anchors = []
-    for anchored in anchored_objects:
-        anchor = getattr(anchored, "anchor", None)
-        marker = getattr(anchor, "_from", None)
-        if marker is None:
-            continue
-        original_row = marker.row + 1
-        if original_row in row_map:
-            marker.row = row_map[original_row] - 1
-        else:
-            removed_anchors.append(anchored)
-            continue
-        end_marker = getattr(anchor, "to", None)
-        if end_marker is not None:
-            original_end_row = end_marker.row + 1
-            if original_end_row in row_map:
-                end_marker.row = row_map[original_end_row] - 1
-    sheet._images = [value for value in getattr(sheet, "_images", []) if value not in removed_anchors]
-    sheet._charts = [value for value in getattr(sheet, "_charts", []) if value not in removed_anchors]
-
-    sheet.row_dimensions.clear()
-    for old_row, dimension in original_dimensions.items():
-        if old_row not in row_map:
-            continue
-        mapped = copy(dimension)
-        mapped.index = row_map[old_row]
-        sheet.row_dimensions[row_map[old_row]] = mapped
-    for cell_range in merged_ranges:
-        mapped_rows = [row_map.get(row) for row in range(cell_range.min_row, cell_range.max_row + 1)]
-        if not mapped_rows or any(row is None for row in mapped_rows):
-            continue
-        if mapped_rows != list(range(mapped_rows[0], mapped_rows[-1] + 1)):
-            continue
-        sheet.merge_cells(
-            start_row=mapped_rows[0], start_column=cell_range.min_col,
-            end_row=mapped_rows[-1], end_column=cell_range.max_col,
-        )
-    for (old_row, column), formula in formulas.items():
-        mapped_row = row_map[old_row]
-        old_coordinate = f"{get_column_letter(column)}{old_row}"
-        new_coordinate = sheet.cell(mapped_row, column).coordinate
-        try:
-            translated = Translator(formula, origin=old_coordinate).translate_formula(new_coordinate)
-        except Exception:
-            translated = formula
-        sheet.cell(mapped_row, column).value = translated
-
-    sheet.freeze_panes = "A9"
-
-    if discount:
-        sheet.cell(header_row, cash_col).value = f"от 50т.р. нал — скидка {discount}%"
-        sheet.cell(header_row, cashless_col).value = f"от 50т.р. безнал — скидка {discount}%"
-        multiplier = Decimal(100 - discount) / Decimal(100)
-        for old_row in selected_item_rows:
-            mapped_row = row_map[old_row]
-            for column in (cash_col, cashless_col):
-                cell = sheet.cell(mapped_row, column)
-                original = to_decimal(cell.value)
-                if original is not None:
-                    cell.value = float((original * multiplier).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-                    cell.number_format = "0.00"
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    workbook.save(destination)
-    workbook.close()
-    restore_native_drawings(source, destination)
-    return len(selected_item_rows)
 
 
 def restore_native_drawings(source: Path, destination: Path) -> None:

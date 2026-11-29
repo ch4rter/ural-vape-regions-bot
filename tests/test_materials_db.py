@@ -26,24 +26,6 @@ def test_product_section_material_lifecycle(tmp_path):
     assert db.get_material(document.id) is None
 
 
-def test_memory_entry_lifecycle(tmp_path):
-    db = MaterialsDB(tmp_path / "materials.sqlite3")
-    entry = db.add_memory_entry(
-        "Андрей Смирнов", "12.03.2024", "07.10.2026",
-        "Ушёл туда, где нет утренних планёрок",
-    )
-
-    assert db.list_memory_entries() == [entry]
-    updated = db.update_memory_entry(
-        entry.id, name="Андрей", epitaph="Покинул чат, но остался в истории"
-    )
-    assert updated.name == "Андрей"
-    assert updated.epitaph == "Покинул чат, но остался в истории"
-    assert updated.start_date == "12.03.2024"
-
-    db.delete_memory_entry(entry.id)
-    assert db.get_memory_entry(entry.id) is None
-    assert db.list_memory_entries() == []
 
 
 def test_material_album_is_stored_ordered_and_deleted_as_one_item(tmp_path):
@@ -222,44 +204,6 @@ def test_private_bot_users_are_tracked_separately(tmp_path):
     assert db.list_unconfirmed_telegram_users() == []
 
 
-def test_waitlist_is_scoped_to_manager_and_remembers_matches(tmp_path):
-    db = MaterialsDB(tmp_path / "materials.sqlite3")
-    first = db.add_wait_entry(
-        -100123, "Vape Shop", 101, "Андрей", "XROS 0.6 2мл", 777, "Нужно 10 упаковок"
-    )
-    second = db.add_wait_entry(-100456, "Другой клиент", 202, "Матвей", "OGGO VLIQ")
-    manual_one = db.add_wait_entry(0, "Клиент без чата", 101, "Андрей", "OGGO VLIQ")
-    manual_two = db.add_wait_entry(0, "Ещё один клиент", 101, "Андрей", "OGGO VLIQ")
-
-    assert {entry.id for entry in db.list_wait_entries(manager_id=101)} == {
-        first.id, manual_one.id, manual_two.id,
-    }
-    assert first.comment == "Нужно 10 упаковок"
-    assert first.source_message_id == 777
-    duplicate = db.add_wait_entry(-100123, "Vape Shop", 101, "Андрей", "xros 0.6 2МЛ")
-    assert duplicate.id == first.id
-    assert len(db.list_wait_entries(manager_id=101)) == 3
-    assert {entry.id for entry in db.list_wait_entries()} == {
-        first.id, second.id, manual_one.id, manual_two.id,
-    }
-    assert db.wait_match_seen(first.id, "xros 0 6 2мл") is False
-    db.record_wait_match(first.id, "xros 0 6 2мл")
-    assert db.wait_match_seen(first.id, "xros 0 6 2мл") is True
-    db.set_wait_last_match(first.id, {"count": 2, "warehouses": ["Москва"], "items": []})
-    assert db.get_wait_entry(first.id).last_match["count"] == 2
-    updated = db.update_wait_entry(first.id, 101, query="картриджи XROS", comment="Любые варианты")
-    assert updated.query == "картриджи XROS"
-    assert updated.comment == "Любые варианты"
-    assert updated.last_match is None
-    assert db.wait_match_seen(first.id, "xros 0 6 2мл") is False
-    assert db.close_wait_entry(first.id, manager_id=202) is False
-    assert db.close_wait_entry(first.id, manager_id=101) is True
-    assert {entry.id for entry in db.list_wait_entries(manager_id=101)} == {
-        manual_one.id, manual_two.id,
-    }
-
-    db.set_setting("service_chat_id", "-100123")
-    assert db.get_setting("service_chat_id") == "-100123"
 
 
 def test_existing_access_table_gets_role_migration(tmp_path):

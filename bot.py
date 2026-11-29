@@ -4,7 +4,6 @@ import html
 import logging
 import os
 import re
-import secrets
 import shutil
 import sqlite3
 import tempfile
@@ -25,17 +24,11 @@ from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    BufferedInputFile,
     CallbackQuery,
     ChatMemberUpdated,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    InlineQuery,
-    InlineQueryResultArticle,
-    InlineQueryResultCachedPhoto,
-    InlineQueryResultDocument,
-    InputTextMessageContent,
     InputMediaDocument,
     InputMediaPhoto,
     KeyboardButton,
@@ -46,9 +39,6 @@ from dotenv import load_dotenv
 from openpyxl import Workbook, load_workbook
 from zoneinfo import ZoneInfo
 
-from crm_bot import configure_crm, router as crm_router
-from crm_db import CRMDatabase
-from contracts import SUPPLIERS, ContractsDB, accountant_message, create_contract_file, digits, supplier
 from customer_activity import (
     ActivityDatabase,
     ActivityReport,
@@ -56,8 +46,7 @@ from customer_activity import (
     build_weekly_report,
     sync_shipments,
 )
-from google_crm import GoogleCRM
-from materials_db import Material, MaterialsDB, MemoryEntry
+from materials_db import Material, MaterialsDB
 from moysklad_price import (
     MoySkladClient,
     MoySkladError,
@@ -74,7 +63,6 @@ from moysklad_bonus import (
     save_classification,
 )
 from sales_progress import fetch_team_revenue, parse_goal, render_progress
-from progress_widget import ProgressWidgets, build_state as build_progress_widget_state
 from order_splitter import ORDER_STORES, split_customer_order
 from order_notifications import (
     OrderNotice,
@@ -82,43 +70,12 @@ from order_notifications import (
     fetch_changed_orders,
     review_notification_targets,
 )
-from order_inline import InlineOrderCard, fetch_inline_order, format_order_caption, render_order_card
-from order_document_inline import (
-    order_document_caption,
-    order_document_description,
-    search_customer_orders,
-    select_print_template,
-)
-from inventory_inline import (
-    InventorySnapshot,
-    InventoryReference,
-    STORE_DISPLAY_ORDER,
-    build_inventory_reference,
-    build_inventory_snapshot,
-    assortment_count,
-    inventory_group_text,
-    inventory_item_text,
-    inventory_card_text,
-    inventory_line_text,
-    inventory_cards,
-    load_inventory_reference,
-    save_inventory_reference,
-    search_inventory,
-    search_inventory_cards,
-    search_inventory_lines,
-)
-from inventory_grouping import export_grouping, load_grouping, rule_key, save_grouping
 from prices_db import (
     PRICE_SOURCE,
     WAREHOUSES,
-    GroupDetails,
-    ItemSummary,
-    PriceTier,
     PricesDB,
     generate_change_report_excel,
     generate_discounted_price,
-    generate_selected_price,
-    normalize_price_text,
     parse_price_file,
     save_price_source,
 )
@@ -126,10 +83,6 @@ from prices_db import (
 
 BASE_DIR = Path(__file__).resolve().parent
 RESULTS_PER_PAGE = 10
-PRICE_VARIANTS_PER_PAGE = 6
-PRICE_ITEMS_PER_PAGE = 6
-PRICE_GROUPS_PER_PAGE = 8
-MAX_SELECTED_PRICE_GROUPS = 50
 SERVICE_CHAT_ID = -5565597780
 CLIENT_TAGS = {
     "sp": "СП",
@@ -141,21 +94,13 @@ router = Router()
 catalog: "Catalog"
 materials_db: MaterialsDB
 prices_db: PricesDB
-crm_database: CRMDatabase
 activity_database: ActivityDatabase
-contracts_database: ContractsDB
 admin_ids: set[int] = set()
-crm_beta_ids: set[int] = {5533726476}
 active_excel_path: Path
 managed_excel_path: Path
 price_storage_path: Path
 bonus_storage_path: Path
 activity_storage_path: Path
-contracts_storage_path: Path
-contract_template_paths = {
-    key: BASE_DIR / "templates" / settings["template"]
-    for key, settings in SUPPLIERS.items()
-}
 price_updates_in_progress: set[str] = set()
 broadcasts_in_progress: set[int] = set()
 broadcast_album_buffers: dict[tuple[int, int, str], list[Message]] = {}
@@ -167,36 +112,8 @@ order_splits_in_progress: set[int] = set()
 sales_progress_cache: dict[str, tuple[datetime, list]] = {}
 sales_progress_locks: dict[str, asyncio.Lock] = {}
 sales_progress_refreshes: dict[tuple[int, int], datetime] = {}
-inline_moysklad_client: MoySkladClient | None = None
-inline_order_cache: dict[str, tuple[datetime, InlineOrderCard | None]] = {}
-inline_order_lock = asyncio.Lock()
-inline_order_background_path = BASE_DIR / "assets" / "order_card_background.png"
-inline_order_logo_path = BASE_DIR / "assets" / "ural_vape_logo_transparent.png"
-inline_inventory_snapshot: InventorySnapshot | None = None
-inline_inventory_reference: InventoryReference | None = None
-inline_inventory_updated_at: datetime | None = None
-inline_inventory_refresh_task: asyncio.Task | None = None
-inline_inventory_reference_path = BASE_DIR / "data" / "inline_inventory_reference.json"
-inline_inventory_grouping_path = BASE_DIR / "data" / "inline_inventory_grouping.json"
-inline_inventory_query_sequence = 0
-inline_inventory_user_queries: dict[int, int] = {}
-inline_inventory_reference_lock = asyncio.Lock()
-inline_document_search_cache: dict[str, tuple[datetime, list]] = {}
-inline_document_url_cache: dict[tuple[str, str, str], tuple[datetime, str]] = {}
-inline_customer_order_template: dict | None = None
 
 
-@dataclass
-class RockPaperScissorsGame:
-    token: str
-    chat_id: int
-    message_id: int
-    created_at: datetime
-    choices: dict[int, str]
-    player_names: dict[int, str]
-
-
-rps_games: dict[tuple[int, str], RockPaperScissorsGame] = {}
 PRICE_MESSAGE_SETTING = "price_command_message"
 PRICE_ATTACHMENT_KIND_SETTING = "price_command_attachment_kind"
 PRICE_ATTACHMENT_ID_SETTING = "price_command_attachment_id"
@@ -205,18 +122,6 @@ HOME_BUTTON_TEXT = "🏠 Главное меню"
 DEFAULT_PRICE_COMMAND_MESSAGE = (
     "📄 <b>Актуальный прайс</b>\n\n"
     "Ниже представлена последняя загруженная версия с базовыми ценами."
-)
-from price_inline import (
-    grouped_card_price_text,
-    grouped_line_price_text,
-    grouped_price_cards,
-    grouped_price_description,
-    group_price_description,
-    group_price_text,
-    item_price_description,
-    item_price_text,
-    search_grouped_prices,
-    search_price_items,
 )
 PERMISSION_LABELS = {
     "broadcasts": "Рассылки",
@@ -270,7 +175,6 @@ TEAM_PROGRESS_CHANNEL_NAMES = {
 
 class AppState(StatesGroup):
     region_search = State()
-    price_search = State()
 
 
 class AdminState(StatesGroup):
@@ -292,13 +196,6 @@ class AdminState(StatesGroup):
     bonus_classification_upload = State()
     order_split_upload = State()
     sales_goal_amount = State()
-    inventory_grouping_upload = State()
-    memory_name = State()
-    memory_start_date = State()
-    memory_end_date = State()
-    memory_edit_name = State()
-    memory_edit_dates = State()
-    memory_edit_epitaph = State()
 
 
 class BroadcastState(StatesGroup):
@@ -307,48 +204,12 @@ class BroadcastState(StatesGroup):
     ready = State()
 
 
-class WaitState(StatesGroup):
-    new_client = State()
-    new_query = State()
-    new_comment = State()
-    edit_query = State()
-    edit_comment = State()
-
-
 class LeadState(StatesGroup):
     full_name = State()
     position = State()
     region = State()
     company = State()
     outlets = State()
-
-
-class ContractState(StatesGroup):
-    entering = State()
-    searching = State()
-
-
-CONTRACT_COMMON_FIELDS = (
-    ("contract_number", "Номер договора", "Введите номер договора.", "Например: <code>291</code>"),
-    ("contract_date", "Дата договора", "Введите дату договора.", "Например: <code>08.09.2026</code>"),
-    ("buyer_name", "Покупатель", "Введите полное официальное наименование покупателя.", "Для ИП — ФИО без приставки «ИП»."),
-    ("representative_genitive", "Подписант", "Введите ФИО подписанта в родительном падеже.", "Например: <code>Сафина Рафиса Рауфовича</code>"),
-)
-CONTRACT_COMPANY_FIELDS = (
-    ("representative_position", "Должность", "Введите должность подписанта в родительном падеже.", "Например: <code>директора</code>"),
-    ("representative_basis", "Основание", "На основании чего действует подписант?", "Например: <code>Устава</code>"),
-)
-CONTRACT_REQUISITE_FIELDS = (
-    ("buyer_inn", "ИНН", "Введите ИНН покупателя.", "Только цифры или привычная запись с пробелами."),
-    ("buyer_kpp", "КПП", "Введите КПП покупателя.", "КПП требуется только для ООО."),
-    ("buyer_ogrn", "ОГРН / ОГРНИП", "Введите ОГРН или ОГРНИП покупателя.", "Бот автоматически уберёт пробелы."),
-    ("buyer_address", "Адрес", "Введите юридический адрес покупателя.", "Одним обычным сообщением."),
-    ("bank_account", "Расчётный счёт", "Введите расчётный счёт.", "Бот автоматически уберёт пробелы."),
-    ("correspondent_account", "Корреспондентский счёт", "Введите корреспондентский счёт.", "Бот автоматически уберёт пробелы."),
-    ("bik", "БИК", "Введите БИК банка.", "Бот автоматически уберёт пробелы."),
-    ("bank_name", "Банк", "Введите полное наименование банка.", "Например: <code>ООО «Банк Точка»</code>"),
-    ("edo_id", "Идентификатор ЭДО", "Введите идентификатор участника ЭДО.", "Он попадёт в готовое сообщение бухгалтеру."),
-)
 
 
 class AccessMiddleware(BaseMiddleware):
@@ -378,21 +239,8 @@ class AccessMiddleware(BaseMiddleware):
                 is_admin(user.id) or materials_db.authorize_user(user.id, user.username)
             ):
                 return await handler(event, data)
-            is_wait_command = bool(re.match(r"^/wait(?:@\w+)?(?:\s|$)", text, re.IGNORECASE))
-            if is_wait_command and user and (
-                is_admin(user.id) or materials_db.authorize_user(user.id, user.username)
-            ):
-                return await handler(event, data)
-            is_game_command = bool(re.match(r"^/game(?:@\w+)?\s*$", text, re.IGNORECASE))
-            if is_game_command:
-                return await handler(event, data)
-            is_progress_command = bool(re.match(r"^/progress2?(?:@\w+)?\s*$", text, re.IGNORECASE))
+            is_progress_command = bool(re.match(r"^/progress(?:@\w+)?\s*$", text, re.IGNORECASE))
             if is_progress_command and user and (
-                is_admin(user.id) or materials_db.authorize_user(user.id, user.username)
-            ):
-                return await handler(event, data)
-            is_memory_command = bool(re.match(r"^/memory(?:@\w+)?\s*$", text, re.IGNORECASE))
-            if is_memory_command and user and (
                 is_admin(user.id) or materials_db.authorize_user(user.id, user.username)
             ):
                 return await handler(event, data)
@@ -405,8 +253,6 @@ class AccessMiddleware(BaseMiddleware):
                 is_admin(user.id) or materials_db.authorize_user(user.id, user.username)
             ):
                 return await handler(event, data)
-            if callback_data.startswith("game:"):
-                return await handler(event, data)
             if callback_data.startswith("progress:") and user and (
                 is_admin(user.id) or materials_db.authorize_user(user.id, user.username)
             ):
@@ -415,12 +261,6 @@ class AccessMiddleware(BaseMiddleware):
                 await event.answer("Настройка доступна только сотрудникам.", show_alert=True)
             return None
         if not user or is_admin(user.id) or materials_db.authorize_user(user.id, user.username):
-            return await handler(event, data)
-        if isinstance(event, Message) and re.match(
-            r"^/game(?:@\w+)?\s*$", (event.text or "").strip(), re.IGNORECASE
-        ):
-            return await handler(event, data)
-        if isinstance(event, CallbackQuery) and (event.data or "").startswith("game:"):
             return await handler(event, data)
         lead_state = data.get("raw_state")
         lead_states = {
@@ -646,460 +486,6 @@ def has_internal_access(user_id: int | None, username: str | None = None) -> boo
     )
 
 
-def can_manage_contracts(user_id: int | None, username: str | None = None) -> bool:
-    if not user_id:
-        return False
-    if is_admin(user_id):
-        return True
-    return materials_db.user_role(user_id, username) == "assistant"
-
-
-async def cached_inline_order(query: str) -> InlineOrderCard | None:
-    normalized = query.strip().casefold()
-    cached = inline_order_cache.get(normalized)
-    if cached and datetime.now() - cached[0] < timedelta(seconds=60):
-        return cached[1]
-    if inline_moysklad_client is None:
-        return None
-    async with inline_order_lock:
-        cached = inline_order_cache.get(normalized)
-        if cached and datetime.now() - cached[0] < timedelta(seconds=60):
-            return cached[1]
-        order = await asyncio.wait_for(
-            asyncio.to_thread(
-                fetch_inline_order,
-                inline_moysklad_client,
-                query,
-                prices_db.item_summaries(),
-            ),
-            timeout=25,
-        )
-        inline_order_cache[normalized] = (datetime.now(), order)
-        return order
-
-
-async def refresh_inline_inventory() -> InventorySnapshot:
-    global inline_inventory_snapshot, inline_inventory_updated_at, inline_inventory_reference
-    if inline_moysklad_client is None:
-        raise RuntimeError("Не настроено подключение к МоемуСкладу")
-    catalog = prices_db.item_summaries()
-    inline_inventory_reference = await ensure_inline_inventory_reference(catalog)
-    snapshot = await asyncio.to_thread(
-        build_inventory_snapshot, inline_moysklad_client, catalog, inline_inventory_reference
-    )
-    inline_inventory_snapshot = snapshot
-    inline_inventory_updated_at = datetime.now(ZoneInfo("Europe/Moscow")).replace(tzinfo=None)
-    logging.info(
-        "Inline-остатки обновлены: %s позиций, %s групп",
-        len(snapshot.items), len(snapshot.groups),
-    )
-    return snapshot
-
-
-async def ensure_inline_inventory_reference(catalog=None) -> InventoryReference:
-    """Load the daily assortment and prices cache, refreshing it at most once a day."""
-    global inline_inventory_reference
-    if inline_moysklad_client is None:
-        raise RuntimeError("Не настроено подключение к МоемуСкладу")
-    today = datetime.now(ZoneInfo("Europe/Moscow")).date().isoformat()
-    if inline_inventory_reference is None:
-        inline_inventory_reference = await asyncio.to_thread(
-            load_inventory_reference, inline_inventory_reference_path
-        )
-    if inline_inventory_reference is None or inline_inventory_reference.built_on != today:
-        async with inline_inventory_reference_lock:
-            if inline_inventory_reference is None or inline_inventory_reference.built_on != today:
-                inline_inventory_reference = await asyncio.to_thread(
-                    build_inventory_reference,
-                    inline_moysklad_client,
-                    catalog if catalog is not None else prices_db.item_summaries(),
-                    built_on=today,
-                    cash_price_type=os.getenv("MOYSKLAD_CASH_PRICE_TYPE", "").strip(),
-                    cashless_price_type=os.getenv("MOYSKLAD_CASHLESS_PRICE_TYPE", "").strip(),
-                )
-                await asyncio.to_thread(
-                    save_inventory_reference, inline_inventory_reference_path, inline_inventory_reference
-                )
-    return inline_inventory_reference
-
-
-def start_inline_inventory_refresh() -> asyncio.Task:
-    global inline_inventory_refresh_task
-    if inline_inventory_refresh_task is None or inline_inventory_refresh_task.done():
-        inline_inventory_refresh_task = asyncio.create_task(refresh_inline_inventory())
-        inline_inventory_refresh_task.add_done_callback(log_inline_inventory_refresh)
-    return inline_inventory_refresh_task
-
-
-def log_inline_inventory_refresh(task: asyncio.Task) -> None:
-    if task.cancelled():
-        return
-    error = task.exception()
-    if error:
-        logging.error("Не удалось обновить inline-остатки: %s", error)
-
-
-async def cached_inline_inventory() -> InventorySnapshot | None:
-    if inline_moysklad_client is None:
-        return None
-    now = datetime.now(ZoneInfo("Europe/Moscow")).replace(tzinfo=None)
-    stale = (
-        inline_inventory_updated_at is None
-        or now - inline_inventory_updated_at >= timedelta(minutes=3)
-    )
-    if inline_inventory_snapshot is not None and not stale:
-        return inline_inventory_snapshot
-    try:
-        return await asyncio.wait_for(asyncio.shield(start_inline_inventory_refresh()), timeout=8)
-    except asyncio.TimeoutError:
-        return inline_inventory_snapshot
-
-
-async def answer_inventory_inline(inline_query: InlineQuery, query: str) -> None:
-    global inline_inventory_query_sequence
-    # Telegram sends a new inline update for almost every entered character.
-    # First validate the unfinished query against the local price catalog, then
-    # debounce per user so only the last query in a typing burst may read stock.
-    # Group search also contains item names in its local search index, so one
-    # local lookup validates both group and product queries.
-    if not prices_db.search_groups(query, limit=1):
-        await inline_query.answer([], cache_time=2, is_personal=True)
-        return
-    inline_inventory_query_sequence += 1
-    sequence = inline_inventory_query_sequence
-    inline_inventory_user_queries[inline_query.from_user.id] = sequence
-    await asyncio.sleep(0.7)
-    if inline_inventory_user_queries.get(inline_query.from_user.id) != sequence:
-        await inline_query.answer([], cache_time=1, is_personal=True)
-        return
-    snapshot = await cached_inline_inventory()
-    if snapshot is None:
-        await inline_query.answer([], cache_time=1, is_personal=True)
-        return
-    groups, items = search_inventory(snapshot, query)
-    rules = await asyncio.to_thread(load_grouping, inline_inventory_grouping_path)
-    all_cards = inventory_cards(snapshot, rules)
-    cards = search_inventory_cards(all_cards, query)
-    lines = search_inventory_lines(all_cards, query)
-    updated = (inline_inventory_updated_at or datetime.now()).strftime("%d.%m.%Y %H:%M")
-    results = []
-    for card in cards:
-        results.append(InlineQueryResultArticle(
-            id=f"stock-card-{card.key}", title=f"📦 {card.name}",
-            description=f"Линеек: {len(card.lines)} · остатки и ассортимент по складам",
-            input_message_content=InputTextMessageContent(
-                message_text=inventory_card_text(card, updated), parse_mode=ParseMode.HTML,
-            ),
-        ))
-    for line in lines:
-        results.append(InlineQueryResultArticle(
-            id=f"stock-line-{line.key}", title=f"▫️ {line.name}",
-            description=f"{line.card_name} · остатки и ассортимент по складам",
-            input_message_content=InputTextMessageContent(
-                message_text=inventory_line_text(line, updated), parse_mode=ParseMode.HTML,
-            ),
-        ))
-    mapped_groups = set(rules)
-    mapped_groups.update(rule_key(rule.source_group, rule.source_category) for rule in rules.values())
-    excluded_groups = {key for key, rule in rules.items() if rule.excluded}
-    excluded_groups.update(rule_key(rule.source_group, rule.source_category) for rule in rules.values() if rule.excluded)
-    for group in groups:
-        group_keys = {rule_key(group.name, group.category_name, group.folder_path, group.folder_id), rule_key(group.name, group.category_name)}
-        if group_keys & mapped_groups:
-            continue
-        quantities = " · ".join(
-            f"{label}: {quantity:g}"
-            for label, quantity in zip(STORE_DISPLAY_ORDER, group.quantities)
-        )
-        results.append(InlineQueryResultArticle(
-            id=f"stock-group-{group.key}",
-            title=f"📦 {group.name}",
-            description=f"Всего {group.total:g} шт. · {assortment_count(len(group.items), group.category_name)} · {quantities}",
-            input_message_content=InputTextMessageContent(
-                message_text=inventory_group_text(group, updated),
-                parse_mode=ParseMode.HTML,
-            ),
-        ))
-    for item in items:
-        item_keys = {rule_key(item.group_name, item.category_name, item.folder_path, item.folder_id), rule_key(item.group_name, item.category_name)}
-        if item_keys & excluded_groups:
-            continue
-        item_id = secrets.token_hex(4) + str(abs(hash(item.key)) % 10_000_000)
-        quantities = " · ".join(
-            f"{label}: {quantity:g}"
-            for label, quantity in zip(STORE_DISPLAY_ORDER, item.quantities)
-        )
-        results.append(InlineQueryResultArticle(
-            id=f"stock-item-{item_id}",
-            title=item.name,
-            description=f"Всего {item.total:g} шт. · {quantities}",
-            input_message_content=InputTextMessageContent(
-                message_text=inventory_item_text(item, updated),
-                parse_mode=ParseMode.HTML,
-            ),
-        ))
-    await inline_query.answer(results[:20], cache_time=5, is_personal=True)
-
-
-async def answer_price_inline(inline_query: InlineQuery, query: str) -> None:
-    """Answer from the daily read-only MoySklad assortment and price cache."""
-    global inline_inventory_query_sequence
-    if not prices_db.search_groups(query, limit=1):
-        await inline_query.answer([], cache_time=2, is_personal=True)
-        return
-    inline_inventory_query_sequence += 1
-    sequence = inline_inventory_query_sequence
-    inline_inventory_user_queries[inline_query.from_user.id] = sequence
-    await asyncio.sleep(0.7)
-    if inline_inventory_user_queries.get(inline_query.from_user.id) != sequence:
-        await inline_query.answer([], cache_time=1, is_personal=True)
-        return
-    reference = await ensure_inline_inventory_reference()
-    api_items_by_key = {}
-    for item in reference.items_by_assortment.values():
-        key = item.code.strip().casefold() or normalize_price_text(item.name)
-        if item.warehouse_prices:
-            api_items_by_key[key] = item
-    groups = prices_db.search_groups(query, limit=8)
-    all_api_items = list(api_items_by_key.values())
-    items = search_price_items(all_api_items, query)
-    rules = await asyncio.to_thread(load_grouping, inline_inventory_grouping_path)
-    price_cards, price_lines = search_grouped_prices(grouped_price_cards(all_api_items, rules), query)
-    updated = datetime.fromisoformat(reference.built_on).strftime("%d.%m.%Y")
-    results = []
-    for card in price_cards:
-        results.append(InlineQueryResultArticle(
-            id=f"price-card-{card.key}", title=f"💰 {card.name}",
-            description=grouped_price_description(card.lines),
-            input_message_content=InputTextMessageContent(
-                message_text=grouped_card_price_text(card, updated), parse_mode=ParseMode.HTML),
-        ))
-    for line in price_lines:
-        results.append(InlineQueryResultArticle(
-            id=f"price-line-{line.key}", title=f"▫️ {line.name}",
-            description=grouped_price_description((line,)),
-            input_message_content=InputTextMessageContent(
-                message_text=grouped_line_price_text(line, updated), parse_mode=ParseMode.HTML),
-        ))
-    mapped_groups = set(rules)
-    mapped_groups.update(rule_key(rule.source_group, rule.source_category) for rule in rules.values())
-    excluded_groups = {key for key, rule in rules.items() if rule.excluded}
-    excluded_groups.update(rule_key(rule.source_group, rule.source_category) for rule in rules.values() if rule.excluded)
-    for group in groups:
-        group_keys = {rule_key(group.display_name, group.category_name)}
-        if group_keys & mapped_groups:
-            continue
-        matching = [
-            item for item in api_items_by_key.values()
-            if normalize_price_text(item.group_name) == normalize_price_text(group.display_name)
-            and normalize_price_text(item.category_name) == normalize_price_text(group.category_name)
-        ]
-        tiers = {}
-        for item in matching:
-            cash, cashless = item.warehouse_prices[PRICE_SOURCE]
-            tiers.setdefault((cash, cashless), set()).add(
-                item.code.strip().casefold() or normalize_price_text(item.name)
-            )
-        price_tiers = tuple(
-            PriceTier(cash, cashless, len(identities))
-            for (cash, cashless), identities in sorted(tiers.items())
-        )
-        if not price_tiers:
-            continue
-        details = GroupDetails(group, price_tiers, len(matching))
-        results.append(InlineQueryResultArticle(
-            id=f"price-group-{group.callback_id}",
-            title=f"💰 {group.display_name}",
-            description=group_price_description(details),
-            input_message_content=InputTextMessageContent(
-                message_text=group_price_text(details, updated),
-                parse_mode=ParseMode.HTML,
-            ),
-        ))
-    for item in items:
-        item_keys = {rule_key(item.group_name, item.category_name, item.folder_path, item.folder_id), rule_key(item.group_name, item.category_name)}
-        if item_keys & excluded_groups:
-            continue
-        results.append(InlineQueryResultArticle(
-            id=f"price-item-{item.callback_id}",
-            title=item.name,
-            description=item_price_description(item),
-            input_message_content=InputTextMessageContent(
-                message_text=item_price_text(item, updated),
-                parse_mode=ParseMode.HTML,
-            ),
-        ))
-    await inline_query.answer(results[:20], cache_time=10, is_personal=True)
-
-
-async def answer_order_document_inline(inline_query: InlineQuery, query: str) -> None:
-    """Return current customer-order print forms as inline PDF documents."""
-    global inline_inventory_query_sequence, inline_customer_order_template
-    if inline_moysklad_client is None:
-        await inline_query.answer([], cache_time=1, is_personal=True)
-        return
-    inline_inventory_query_sequence += 1
-    sequence = inline_inventory_query_sequence
-    inline_inventory_user_queries[inline_query.from_user.id] = sequence
-    await asyncio.sleep(0.9)
-    if inline_inventory_user_queries.get(inline_query.from_user.id) != sequence:
-        await inline_query.answer([], cache_time=1, is_personal=True)
-        return
-
-    now = datetime.now(ZoneInfo("Europe/Moscow")).replace(tzinfo=None)
-    cache_key = normalize_price_text(query)
-    cached = inline_document_search_cache.get(cache_key)
-    if cached and now - cached[0] < timedelta(seconds=20):
-        orders = cached[1]
-    else:
-        orders = await asyncio.wait_for(
-            asyncio.to_thread(search_customer_orders, inline_moysklad_client, query),
-            timeout=15,
-        )
-        inline_document_search_cache[cache_key] = (now, orders)
-    if not orders:
-        logging.info("Inline-накладная: по запросу %r заказы не найдены", query)
-        await inline_query.answer([], cache_time=2, is_personal=True)
-        return
-
-    logging.info("Inline-накладная: запрос %r, найдено заказов: %s", query, len(orders))
-
-    if inline_customer_order_template is None:
-        templates = await asyncio.wait_for(
-            asyncio.to_thread(inline_moysklad_client.customer_order_print_templates),
-            timeout=12,
-        )
-        configured = os.getenv("MOYSKLAD_CUSTOMERORDER_PRINT_TEMPLATE", "Накладная").strip()
-        inline_customer_order_template = select_print_template(templates, configured)
-        if inline_customer_order_template is None:
-            available = ", ".join(str(value.get("name") or "") for value in templates)
-            logging.error(
-                "Не найдена печатная форма заказа покупателя %r. Доступны: %s",
-                configured, available or "нет шаблонов",
-            )
-            await inline_query.answer([], cache_time=2, is_personal=True)
-            return
-
-    template_href = str(inline_customer_order_template.get("meta", {}).get("href") or "")
-
-    async def document_url(order):
-        key = (order.order_id, order.updated, template_href)
-        existing = inline_document_url_cache.get(key)
-        if existing and now - existing[0] < timedelta(minutes=10):
-            return existing[1]
-        url = await asyncio.to_thread(
-            inline_moysklad_client.export_customer_order_pdf_url,
-            order.order_id,
-            inline_customer_order_template,
-        )
-        inline_document_url_cache[key] = (now, url)
-        return url
-
-    urls = await asyncio.wait_for(
-        asyncio.gather(*(document_url(order) for order in orders), return_exceptions=True),
-        timeout=20,
-    )
-    results = []
-    for order, url in zip(orders, urls):
-        if isinstance(url, Exception):
-            logging.warning("Не сформирована накладная заказа %s: %s", order.number, url)
-            continue
-        result_id = secrets.token_hex(4) + order.order_id.replace("-", "")[:24]
-        results.append(InlineQueryResultDocument(
-            id=f"order-doc-{result_id}"[:64],
-            title=f"📄 {order.agent} · заказ №{order.number}",
-            description=order_document_description(order),
-            document_url=url,
-            mime_type="application/pdf",
-            caption=order_document_caption(order),
-            parse_mode=ParseMode.HTML,
-        ))
-    await inline_query.answer(results, cache_time=1, is_personal=True)
-
-
-@router.inline_query()
-async def inline_order_search(inline_query: InlineQuery, bot: Bot) -> None:
-    if not has_internal_access(inline_query.from_user.id, inline_query.from_user.username):
-        await inline_query.answer([], cache_time=5, is_personal=True)
-        return
-    raw_query = inline_query.query.strip()
-    forced_order = bool(re.match(r"^заказ\s+", raw_query, flags=re.IGNORECASE))
-    forced_price = bool(re.match(r"^цена(?:\s+|$)", raw_query, flags=re.IGNORECASE))
-    forced_document = bool(re.match(r"^накладная(?:\s+|$)", raw_query, flags=re.IGNORECASE))
-    query = re.sub(r"^(?:заказ|цена|накладная|товар|группа)\s+", "", raw_query, flags=re.IGNORECASE).lstrip("№#")
-    minimum_length = 3
-    if len(query) < minimum_length:
-        await inline_query.answer([], cache_time=1, is_personal=True)
-        return
-    if forced_price:
-        try:
-            await answer_price_inline(inline_query, query)
-        except Exception:
-            logging.exception("Ошибка inline-поиска цены %s", query)
-            await inline_query.answer([], cache_time=1, is_personal=True)
-        return
-    if forced_document:
-        try:
-            await answer_order_document_inline(inline_query, query)
-        except asyncio.TimeoutError:
-            logging.warning("Тайм-аут inline-поиска накладной %s", query)
-            await inline_query.answer([], cache_time=1, is_personal=True)
-        except Exception:
-            logging.exception("Ошибка inline-поиска накладной %s", query)
-            await inline_query.answer([], cache_time=1, is_personal=True)
-        return
-    if not forced_order and not query.isdigit():
-        try:
-            await answer_inventory_inline(inline_query, query)
-        except Exception:
-            logging.exception("Ошибка inline-поиска остатков %s", query)
-            await inline_query.answer([], cache_time=1, is_personal=True)
-        return
-    try:
-        order = await cached_inline_order(query)
-        if not order:
-            await inline_query.answer([], cache_time=5, is_personal=True)
-            return
-        now = datetime.now(ZoneInfo("Europe/Moscow"))
-        history = await asyncio.to_thread(
-            activity_database.inline_client_history,
-            order.agent,
-            now=now.replace(tzinfo=None),
-        )
-        file_id = materials_db.inline_order_card_file(order.order_id, order.fingerprint)
-        if not file_id:
-            image_bytes = await asyncio.to_thread(
-                render_order_card, order, inline_order_background_path, inline_order_logo_path
-            )
-            cache_chat_id = int(os.getenv("INLINE_ORDER_CACHE_CHAT_ID", str(SERVICE_CHAT_ID)))
-            uploaded = await bot.send_photo(
-                cache_chat_id,
-                BufferedInputFile(image_bytes, filename=f"order_{order.name}.jpg"),
-                disable_notification=True,
-            )
-            if not uploaded.photo:
-                raise RuntimeError("Telegram не вернул file_id карточки заказа")
-            file_id = uploaded.photo[-1].file_id
-            materials_db.save_inline_order_card_file(order.order_id, order.fingerprint, file_id)
-            with suppress(Exception):
-                await bot.delete_message(cache_chat_id, uploaded.message_id)
-        result = InlineQueryResultCachedPhoto(
-            id=order.fingerprint[:32],
-            photo_file_id=file_id,
-            title=f"Заказ №{order.name} · {order.agent}",
-            description=f"{order.state} · {order.total:,.0f} ₽".replace(",", " "),
-            caption=format_order_caption(order, history, now=now.replace(tzinfo=None)),
-            parse_mode=ParseMode.HTML,
-        )
-        await inline_query.answer([result], cache_time=10, is_personal=True)
-    except asyncio.TimeoutError:
-        logging.warning("Тайм-аут inline-поиска заказа %s", query)
-        await inline_query.answer([], cache_time=1, is_personal=True)
-    except Exception:
-        logging.exception("Ошибка inline-поиска заказа %s", query)
-        await inline_query.answer([], cache_time=1, is_personal=True)
-
-
 def can_receive_activity_report(user_id: int | None) -> bool:
     if not user_id:
         return False
@@ -1143,7 +529,6 @@ def main_menu(user_id: int | None) -> InlineKeyboardMarkup:
     ]
     if internal:
         buttons[1:1] = [
-            InlineKeyboardButton(text="💰 Цены", callback_data="main:prices"),
             InlineKeyboardButton(text="📄 Прайсы", callback_data="main:price_files"),
             InlineKeyboardButton(text="📊 Изменения", callback_data="main:price_reports"),
         ]
@@ -1151,9 +536,6 @@ def main_menu(user_id: int | None) -> InlineKeyboardMarkup:
             buttons.append(InlineKeyboardButton(
                 text="📈 Мои отгрузки", callback_data="myship:menu"
             ))
-        buttons.append(InlineKeyboardButton(text="🔔 Ожидания", callback_data="main:waitlist"))
-        if can_manage_contracts(user_id):
-            buttons.append(InlineKeyboardButton(text="📄 Договоры", callback_data="contracts:menu"))
         if can_receive_activity_report(user_id):
             buttons.append(InlineKeyboardButton(
                 text="👥 Новые кенты и кенты-потеряшки",
@@ -1173,8 +555,6 @@ def main_menu(user_id: int | None) -> InlineKeyboardMarkup:
     if has_management_access(user_id):
         extra.append(InlineKeyboardButton(text="⚙️ Управление", callback_data="main:admin"))
     rows.extend(button_grid(extra))
-    if user_id in crm_beta_ids:
-        rows.append([InlineKeyboardButton(text="📇 CRM · Бета", callback_data="crm:menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1218,422 +598,6 @@ async def show_main(target: Message, user_id: int | None, *, edit: bool = False)
             reply_markup=persistent_home_keyboard(),
         )
         await target.answer("Выберите нужный раздел:", reply_markup=main_menu(user_id))
-
-
-def contract_fields(buyer_type: str) -> list[tuple[str, str, str, str]]:
-    fields = list(CONTRACT_COMMON_FIELDS)
-    if buyer_type == "ooo":
-        fields.extend(CONTRACT_COMPANY_FIELDS)
-    fields.extend(
-        field for field in CONTRACT_REQUISITE_FIELDS
-        if buyer_type == "ooo" or field[0] != "buyer_kpp"
-    )
-    return fields
-
-
-def contract_field(field_key: str, buyer_type: str):
-    return next((field for field in contract_fields(buyer_type) if field[0] == field_key), None)
-
-
-def contract_access_denied_markup() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🏠", callback_data="main:menu")]])
-
-
-async def require_contract_access(callback: CallbackQuery) -> bool:
-    if can_manage_contracts(callback.from_user.id, callback.from_user.username):
-        return True
-    await callback.answer("Раздел доступен помощникам и главному администратору.", show_alert=True)
-    return False
-
-
-def contracts_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Новый договор", callback_data="contracts:new", style="success")],
-        [InlineKeyboardButton(text="🔎 Найти договор", callback_data="contracts:search")],
-        [InlineKeyboardButton(text="📥 Выгрузить реестр", callback_data="contracts:export")],
-        compact_nav(),
-    ])
-
-
-def contracts_menu_text() -> str:
-    recent = contracts_database.recent(5)
-    lines = [
-        "📄 <b>Договоры поставки</b>", "",
-        "Формирование договоров от ИП Селеткова и ИП Шмидта и реестр созданных документов.",
-    ]
-    if recent:
-        lines.extend(("", "<b>Последние договоры:</b>"))
-        lines.extend(
-            f"• №{html.escape(row.number)} от {html.escape(row.contract_date)} — "
-            f"{html.escape(row.buyer_name)}"
-            for row in recent
-        )
-    return "\n".join(lines)
-
-
-@router.callback_query(F.data == "contracts:menu")
-async def contracts_menu(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_contract_access(callback):
-        return
-    await state.clear()
-    await callback.answer()
-    await edit_or_answer(callback.message, contracts_menu_text(), contracts_menu_keyboard())
-
-
-@router.callback_query(F.data == "contracts:new")
-async def contract_new(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_contract_access(callback):
-        return
-    await state.clear()
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="ИП Селетков В.Г.", callback_data="contracts:supplier:seletkov")],
-        [InlineKeyboardButton(text="ИП Шмидт А.В.", callback_data="contracts:supplier:shmidt")],
-        [InlineKeyboardButton(text="❌ Отмена", callback_data="contracts:menu", style="danger")],
-    ])
-    await callback.answer()
-    await callback.message.edit_text(
-        "📄 <b>Новый договор</b>\n\nВыберите поставщика:", reply_markup=keyboard
-    )
-
-
-@router.callback_query(F.data.startswith("contracts:supplier:"))
-async def contract_supplier(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_contract_access(callback):
-        return
-    supplier_key = callback.data.rsplit(":", 1)[1]
-    if supplier_key not in SUPPLIERS:
-        await callback.answer("Неизвестный поставщик.", show_alert=True)
-        return
-    await state.set_data({"supplier_key": supplier_key})
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="ИП", callback_data="contracts:type:ip"),
-            InlineKeyboardButton(text="ООО", callback_data="contracts:type:ooo"),
-        ],
-        [InlineKeyboardButton(text="❌ Отмена", callback_data="contracts:menu", style="danger")],
-    ])
-    await callback.answer()
-    await callback.message.edit_text(
-        f"📄 <b>Новый договор</b>\n\nПоставщик: <b>{html.escape(SUPPLIERS[supplier_key]['short'])}</b>\n\n"
-        "Выберите тип покупателя:", reply_markup=keyboard
-    )
-
-
-async def ask_contract_field(message: Message, state: FSMContext) -> None:
-    data = await state.get_data()
-    fields = contract_fields(data["buyer_type"])
-    edit_key = data.get("contract_edit_key")
-    index = int(data.get("contract_index", 0))
-    field = contract_field(edit_key, data["buyer_type"]) if edit_key else fields[index]
-    if not field:
-        await show_contract_review(message, state)
-        return
-    key, label, question, hint = field
-    keyboard_rows = []
-    if key == "contract_date":
-        keyboard_rows.append([InlineKeyboardButton(text="📅 Сегодня", callback_data="contracts:today")])
-    keyboard_rows.append([InlineKeyboardButton(text="❌ Отмена", callback_data="contracts:menu", style="danger")])
-    step = "Редактирование" if edit_key else f"Шаг {index + 1} из {len(fields)}"
-    await message.answer(
-        f"📄 <b>{html.escape(label)}</b> · {step}\n\n{question}\n\n<i>{hint}</i>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard_rows),
-    )
-
-
-@router.callback_query(F.data.startswith("contracts:type:"))
-async def contract_type(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_contract_access(callback):
-        return
-    buyer_type = callback.data.rsplit(":", 1)[1]
-    if buyer_type not in {"ip", "ooo"}:
-        await callback.answer("Неизвестный тип покупателя.", show_alert=True)
-        return
-    await state.set_state(ContractState.entering)
-    data = await state.get_data()
-    supplier_key = data.get("supplier_key", "seletkov")
-    await state.set_data({"supplier_key": supplier_key, "buyer_type": buyer_type, "contract_index": 0})
-    await callback.answer()
-    await callback.message.edit_text(
-        f"✅ Покупатель: <b>{'ИП' if buyer_type == 'ip' else 'ООО'}</b>"
-    )
-    await ask_contract_field(callback.message, state)
-
-
-def normalize_contract_value(key: str, value: str, buyer_type: str) -> tuple[str | None, str | None]:
-    value = " ".join(value.strip().split())
-    if key == "contract_date":
-        if value.casefold() == "сегодня":
-            value = datetime.now(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y")
-        try:
-            datetime.strptime(value, "%d.%m.%Y")
-        except ValueError:
-            return None, "Введите дату в формате ДД.ММ.ГГГГ, например 08.09.2026."
-        return value, None
-    digit_lengths = {
-        "buyer_inn": 12 if buyer_type == "ip" else 10,
-        "buyer_kpp": 9,
-        "buyer_ogrn": 15 if buyer_type == "ip" else 13,
-        "bank_account": 20,
-        "correspondent_account": 20,
-        "bik": 9,
-    }
-    if key in digit_lengths:
-        value = digits(value)
-        expected = digit_lengths[key]
-        if len(value) != expected:
-            return None, f"Ожидается {expected} цифр. Сейчас получено: {len(value)}."
-        return value, None
-    if key == "contract_number" and (not value or len(value) > 30):
-        return None, "Введите номер договора длиной не более 30 символов."
-    if key == "edo_id" and len(value) < 8:
-        return None, "Идентификатор ЭДО выглядит слишком коротким. Проверьте значение."
-    if len(value) < 2:
-        return None, "Ответ выглядит слишком коротким. Проверьте значение."
-    return value, None
-
-
-async def advance_contract(message: Message, state: FSMContext) -> None:
-    data = await state.get_data()
-    next_index = int(data.get("contract_index", 0)) + 1
-    fields = contract_fields(data["buyer_type"])
-    await state.update_data(contract_index=next_index)
-    if next_index >= len(fields):
-        await show_contract_review(message, state)
-    else:
-        await ask_contract_field(message, state)
-
-
-@router.message(StateFilter(ContractState.entering), F.text, F.text != HOME_BUTTON_TEXT)
-async def contract_value(message: Message, state: FSMContext) -> None:
-    if not can_manage_contracts(message.from_user.id, message.from_user.username):
-        await state.clear()
-        return
-    data = await state.get_data()
-    if data.get("contract_wait_duplicate"):
-        await message.answer("Используйте кнопки под предупреждением о повторном номере.")
-        return
-    fields = contract_fields(data["buyer_type"])
-    edit_key = data.get("contract_edit_key")
-    index = int(data.get("contract_index", 0))
-    key = edit_key or fields[index][0]
-    value, error = normalize_contract_value(key, message.text, data["buyer_type"])
-    if error:
-        await message.answer(f"⚠️ {html.escape(error)}")
-        return
-    await state.update_data(**{key: value})
-    if edit_key:
-        await state.update_data(contract_edit_key=None)
-        await show_contract_review(message, state)
-        return
-    if key == "contract_number":
-        duplicates = contracts_database.by_number(value, data.get("supplier_key", "seletkov"))
-        if duplicates:
-            duplicate = duplicates[0]
-            await state.update_data(contract_wait_duplicate=True)
-            await message.answer(
-                "⚠️ <b>Такой номер уже встречался</b>\n\n"
-                f"№{html.escape(duplicate.number)} от {html.escape(duplicate.contract_date)}\n"
-                f"Покупатель: <b>{html.escape(duplicate.buyer_name)}</b>\n\n"
-                "Можно изменить номер или осознанно продолжить.",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="Продолжить", callback_data="contracts:duplicate:continue", style="success")],
-                    [InlineKeyboardButton(text="Изменить номер", callback_data="contracts:duplicate:change")],
-                    [InlineKeyboardButton(text="❌ Отмена", callback_data="contracts:menu", style="danger")],
-                ]),
-            )
-            return
-    await advance_contract(message, state)
-
-
-@router.callback_query(F.data == "contracts:today", StateFilter(ContractState.entering))
-async def contract_today(callback: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    fields = contract_fields(data["buyer_type"])
-    edit_key = data.get("contract_edit_key")
-    key = edit_key or fields[int(data.get("contract_index", 0))][0]
-    if key != "contract_date":
-        await callback.answer("Эта кнопка уже неактуальна.", show_alert=True)
-        return
-    await state.update_data(contract_date=datetime.now(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y"))
-    await callback.answer("Дата установлена")
-    if edit_key:
-        await state.update_data(contract_edit_key=None)
-        await show_contract_review(callback.message, state)
-    else:
-        await advance_contract(callback.message, state)
-
-
-@router.callback_query(F.data.startswith("contracts:duplicate:"), StateFilter(ContractState.entering))
-async def contract_duplicate_choice(callback: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    if not data.get("contract_wait_duplicate"):
-        await callback.answer("Предупреждение уже обработано.", show_alert=True)
-        return
-    action = callback.data.rsplit(":", 1)[1]
-    await state.update_data(contract_wait_duplicate=False)
-    await callback.answer()
-    if action == "change":
-        await callback.message.edit_text("Введите другой номер договора.")
-        await ask_contract_field(callback.message, state)
-    else:
-        await callback.message.edit_text("✅ Продолжаем с указанным номером.")
-        await advance_contract(callback.message, state)
-
-
-def contract_review_text(data: dict) -> str:
-    buyer_type = data["buyer_type"]
-    buyer_label = f"ИП {data['buyer_name']}" if buyer_type == "ip" else data["buyer_name"]
-    lines = [
-        "📄 <b>Проверьте договор</b>", "",
-        f"Номер: <b>№{html.escape(data['contract_number'])}</b>",
-        f"Дата: <b>{html.escape(data['contract_date'])}</b>",
-        f"Поставщик: <b>{html.escape(supplier(data)['short'])}</b>",
-        f"Покупатель: <b>{html.escape(buyer_label)}</b>",
-        f"ИНН: <code>{html.escape(data['buyer_inn'])}</code>",
-    ]
-    if data.get("buyer_kpp"):
-        lines.append(f"КПП: <code>{html.escape(data['buyer_kpp'])}</code>")
-    lines.extend([
-        f"ОГРН{'ИП' if buyer_type == 'ip' else ''}: <code>{html.escape(data['buyer_ogrn'])}</code>",
-        f"Адрес: {html.escape(data['buyer_address'])}", "",
-        f"Банк: <b>{html.escape(data['bank_name'])}</b>",
-        f"Р/с: <code>{html.escape(data['bank_account'])}</code>",
-        f"К/с: <code>{html.escape(data['correspondent_account'])}</code>",
-        f"БИК: <code>{html.escape(data['bik'])}</code>", "",
-        f"ЭДО: <code>{html.escape(data['edo_id'])}</code>",
-    ])
-    if contracts_database.by_number(data["contract_number"], data.get("supplier_key", "seletkov")):
-        lines.extend(("", "⚠️ <i>Этот номер уже есть в реестре. Вы подтвердили продолжение.</i>"))
-    return "\n".join(lines)
-
-
-async def show_contract_review(message: Message, state: FSMContext) -> None:
-    data = await state.get_data()
-    await state.set_state(ContractState.entering)
-    await message.answer(
-        contract_review_text(data),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Сформировать договор", callback_data="contracts:generate", style="success")],
-            [InlineKeyboardButton(text="✏️ Изменить данные", callback_data="contracts:edit")],
-            [InlineKeyboardButton(text="❌ Отмена", callback_data="contracts:menu", style="danger")],
-        ]),
-    )
-
-
-@router.callback_query(F.data == "contracts:edit", StateFilter(ContractState.entering))
-async def contract_edit(callback: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    fields = contract_fields(data["buyer_type"])
-    buttons = [InlineKeyboardButton(text=field[1], callback_data=f"contracts:field:{field[0]}") for field in fields]
-    rows = button_grid(buttons)
-    rows.append([InlineKeyboardButton(text="⬅️", callback_data="contracts:review")])
-    await callback.answer()
-    await callback.message.edit_text(
-        "✏️ <b>Что изменить?</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
-    )
-
-
-@router.callback_query(F.data.startswith("contracts:field:"), StateFilter(ContractState.entering))
-async def contract_edit_field(callback: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    key = callback.data.rsplit(":", 1)[1]
-    if not contract_field(key, data["buyer_type"]):
-        await callback.answer("Поле не найдено.", show_alert=True)
-        return
-    await state.update_data(contract_edit_key=key)
-    await callback.answer()
-    await ask_contract_field(callback.message, state)
-
-
-@router.callback_query(F.data == "contracts:review", StateFilter(ContractState.entering))
-async def contract_back_review(callback: CallbackQuery, state: FSMContext) -> None:
-    await callback.answer()
-    await show_contract_review(callback.message, state)
-
-
-@router.callback_query(F.data == "contracts:generate", StateFilter(ContractState.entering))
-async def contract_generate(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_contract_access(callback):
-        return
-    data = await state.get_data()
-    required = [field[0] for field in contract_fields(data.get("buyer_type", ""))]
-    if any(not data.get(key) for key in required):
-        await callback.answer("Не все обязательные поля заполнены.", show_alert=True)
-        return
-    await callback.answer("Формирую договор…")
-    try:
-        template_path = contract_template_paths[data.get("supplier_key", "seletkov")]
-        destination = await asyncio.to_thread(
-            create_contract_file, template_path, contracts_storage_path, data
-        )
-        creator_name = callback.from_user.full_name or callback.from_user.username or str(callback.from_user.id)
-        await asyncio.to_thread(
-            contracts_database.add, data, callback.from_user.id, creator_name, destination
-        )
-        await callback.message.answer_document(
-            FSInputFile(destination),
-            caption=(
-                "✅ <b>Договор сформирован</b>\n\n"
-                f"№{html.escape(data['contract_number'])} от {html.escape(data['contract_date'])}\n"
-                f"Покупатель: <b>{html.escape(data['buyer_name'])}</b>"
-            ),
-        )
-        message_for_accountant = accountant_message(data)
-        await callback.message.answer(
-            "📨 <b>Сообщение бухгалтеру</b>\n\n"
-            "Нажмите на текст, чтобы скопировать:\n"
-            f"<pre>{html.escape(message_for_accountant)}</pre>",
-            reply_markup=contracts_menu_keyboard(),
-        )
-        await state.clear()
-    except Exception:
-        logging.exception("Не удалось сформировать договор")
-        await callback.message.answer(
-            "❌ Не удалось сформировать договор. Данные сохранены в текущем диалоге — попробуйте ещё раз."
-        )
-
-
-@router.callback_query(F.data == "contracts:search")
-async def contract_search_start(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_contract_access(callback):
-        return
-    await state.set_state(ContractState.searching)
-    await callback.answer()
-    await callback.message.edit_text(
-        "🔎 <b>Поиск договора</b>\n\nВведите номер, ИНН или название покупателя.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="contracts:menu", style="danger")]]),
-    )
-
-
-@router.message(StateFilter(ContractState.searching), F.text, F.text != HOME_BUTTON_TEXT)
-async def contract_search_result(message: Message, state: FSMContext) -> None:
-    if not can_manage_contracts(message.from_user.id, message.from_user.username):
-        await state.clear()
-        return
-    rows = contracts_database.search(message.text)
-    if not rows:
-        await message.answer("Ничего не найдено. Введите другой запрос.")
-        return
-    lines = ["🔎 <b>Найденные договоры</b>", ""]
-    for row in rows:
-        lines.append(
-            f"• №{html.escape(row.number)} от {html.escape(row.contract_date)} — "
-            f"<b>{html.escape(row.buyer_name)}</b> · ИНН <code>{html.escape(row.buyer_inn)}</code>"
-        )
-    await state.clear()
-    await message.answer("\n".join(lines), reply_markup=contracts_menu_keyboard())
-
-
-@router.callback_query(F.data == "contracts:export")
-async def contract_export(callback: CallbackQuery) -> None:
-    if not await require_contract_access(callback):
-        return
-    await callback.answer("Готовлю реестр…")
-    destination = contracts_storage_path / f"Реестр договоров {datetime.now():%Y-%m-%d_%H-%M}.xlsx"
-    count = await asyncio.to_thread(contracts_database.export_excel, destination)
-    await callback.message.answer_document(
-        FSInputFile(destination), caption=f"📥 <b>Реестр договоров</b>\n\nЗаписей: <b>{count}</b>"
-    )
 
 
 @router.message(F.text == HOME_BUTTON_TEXT)
@@ -2000,18 +964,6 @@ async def command_menu(message: Message, state: FSMContext) -> None:
     ):
         await start_lead_questionnaire(message, state)
         return
-    payload = (message.text or "").split(maxsplit=1)
-    if len(payload) > 1 and payload[1].startswith("wait_"):
-        try:
-            wait_id = int(payload[1].removeprefix("wait_"))
-        except ValueError:
-            wait_id = 0
-        entry = materials_db.get_wait_entry(wait_id)
-        if entry and message.from_user and (
-            entry.manager_id == message.from_user.id or is_admin(message.from_user.id)
-        ):
-            await message.answer(wait_entry_text(entry), reply_markup=wait_entry_keyboard(entry))
-            return
     await show_main(message, message.from_user.id if message.from_user else None)
 
 
@@ -2038,155 +990,6 @@ RPS_LABELS = {
     "paper": "📄 Бумага",
 }
 RPS_BEATS = {"rock": "scissors", "scissors": "paper", "paper": "rock"}
-
-MEMORY_EPITAPHS = (
-    "Ушёл туда, где нет утренних планёрок",
-    "Покинул чат, но остался в пересылаемых сообщениях",
-    "Его последний отчёт всё ещё ждут",
-    "Так и не заполнил таблицу до конца",
-    "Теперь его точно никто не тегнет",
-    "Обрёл вечный покой от рабочих уведомлений",
-    "Не выдержал ещё одного сообщения «есть минутка?»",
-    "Его задачи перешли к другому. Его легенда — нет",
-    "Покинул компанию, но не корпоративные мемы",
-    "Последний раз был в сети в рабочее время",
-)
-
-
-def normalize_memory_date(value: str) -> str | None:
-    try:
-        return datetime.strptime(value.strip(), "%d.%m.%Y").strftime("%d.%m.%Y")
-    except ValueError:
-        return None
-
-
-def format_memory_text(entries: list[MemoryEntry]) -> str:
-    heading = (
-        "🪦 <b>КЛАДБИЩЕ URAL VAPE</b>\n\n"
-        "Здесь покоятся те, кто когда-то был частью нашей команды.\n"
-        "Они покинули рабочие чаты, но навсегда остались в истории компании."
-    )
-    if not entries:
-        return heading + "\n\n🌫 Здесь пока подозрительно тихо."
-    memorials = []
-    for entry in entries:
-        memorials.append(
-            f"🥀 <b>{html.escape(entry.name)}</b>\n"
-            f"{html.escape(entry.start_date)} — {html.escape(entry.end_date)}\n"
-            f"<i>«{html.escape(entry.epitaph)}»</i>"
-        )
-    return (
-        heading + "\n\n" + "\n\n".join(memorials)
-        + "\n\n🕯 Их аккаунты деактивированы,\nно память о них всё ещё активна."
-    )
-
-
-@router.message(Command("memory"))
-async def show_secret_memory(message: Message) -> None:
-    user = message.from_user
-    if not user or not has_internal_access(user.id, user.username):
-        return
-    await message.answer(format_memory_text(materials_db.list_memory_entries()))
-
-
-def rps_keyboard(token: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🪨 Камень", callback_data=f"game:{token}:rock"),
-        InlineKeyboardButton(text="✂️ Ножницы", callback_data=f"game:{token}:scissors"),
-        InlineKeyboardButton(text="📄 Бумага", callback_data=f"game:{token}:paper"),
-    ]])
-
-
-def rps_result(first: str, second: str) -> int:
-    """Return 0 for draw, 1 if the first choice wins, otherwise 2."""
-    if first == second:
-        return 0
-    return 1 if RPS_BEATS[first] == second else 2
-
-
-def game_player_link(user_id: int, name: str) -> str:
-    return f'<a href="tg://user?id={user_id}">{html.escape(name)}</a>'
-
-
-@router.message(Command("game"))
-async def start_secret_game(message: Message) -> None:
-    if message.chat.type == "private":
-        await message.answer("🎮 Эта игра запускается командой <code>/game</code> в групповом чате.")
-        return
-    for key in [key for key in rps_games if key[0] == message.chat.id]:
-        rps_games.pop(key, None)
-    token = secrets.token_urlsafe(5).replace("-", "A").replace("_", "B")
-    sent = await message.answer(
-        "🎮 <b>Камень · ножницы · бумага</b>\n\n"
-        "Нужны два разных игрока. Каждый выбирает один вариант — ход останется "
-        "секретным до выбора второго участника.",
-        reply_markup=rps_keyboard(token),
-    )
-    rps_games[(message.chat.id, token)] = RockPaperScissorsGame(
-        token=token,
-        chat_id=message.chat.id,
-        message_id=sent.message_id,
-        created_at=datetime.now(),
-        choices={},
-        player_names={},
-    )
-
-
-@router.callback_query(F.data.startswith("game:"))
-async def play_secret_game(callback: CallbackQuery) -> None:
-    try:
-        _, token, choice = (callback.data or "").split(":", 2)
-    except ValueError:
-        await callback.answer("Некорректный ход.", show_alert=True)
-        return
-    game = rps_games.get((callback.message.chat.id, token))
-    if (
-        not game
-        or callback.message.message_id != game.message_id
-        or datetime.now() - game.created_at > timedelta(minutes=10)
-    ):
-        rps_games.pop((callback.message.chat.id, token), None)
-        await callback.answer("Этот раунд уже завершён или устарел. Запустите /game ещё раз.", show_alert=True)
-        return
-    if choice not in RPS_LABELS:
-        await callback.answer("Неизвестный вариант.", show_alert=True)
-        return
-    player_id = callback.from_user.id
-    if player_id in game.choices:
-        await callback.answer("Вы уже сделали ход. Ждём второго игрока.", show_alert=True)
-        return
-    game.choices[player_id] = choice
-    game.player_names[player_id] = callback.from_user.full_name
-    if len(game.choices) == 1:
-        await callback.answer("Ход принят и скрыт 🤫")
-        await callback.message.edit_text(
-            "🎮 <b>Камень · ножницы · бумага</b>\n\n"
-            "Первый игрок сделал секретный ход. Ждём второго участника.",
-            reply_markup=rps_keyboard(token),
-        )
-        return
-
-    players = list(game.choices)
-    first_id, second_id = players[0], players[1]
-    first_choice, second_choice = game.choices[first_id], game.choices[second_id]
-    outcome = rps_result(first_choice, second_choice)
-    first = game_player_link(first_id, game.player_names[first_id])
-    second = game_player_link(second_id, game.player_names[second_id])
-    if outcome == 0:
-        verdict = "🤝 <b>Ничья!</b>"
-    else:
-        winner_id = first_id if outcome == 1 else second_id
-        winner = first if winner_id == first_id else second
-        verdict = f"🏆 Победитель: <b>{winner}</b>"
-    rps_games.pop((callback.message.chat.id, token), None)
-    await callback.answer("Раунд завершён!")
-    await callback.message.edit_text(
-        "🎮 <b>Результат игры</b>\n\n"
-        f"{first} — <b>{RPS_LABELS[first_choice]}</b>\n"
-        f"{second} — <b>{RPS_LABELS[second_choice]}</b>\n\n"
-        f"{verdict}\n\n"
-        "Новый раунд: /game",
-    )
 
 
 def shift_month(month: str, offset: int) -> str:
@@ -2264,26 +1067,6 @@ async def _load_progress_rows(month: str, *, force: bool = False) -> list:
     return rows
 
 
-async def progress_widget_snapshot(month: str, page: int, force: bool) -> dict:
-    months = progress_months()
-    if month not in months:
-        raise ValueError("Invalid progress month")
-    goal = parse_goal(materials_db.get_setting(sales_goal_key(month)))
-    rows = await load_progress_rows(month, force=force) if goal else []
-    return build_progress_widget_state(
-        month, months, month_title(month).capitalize(), goal, rows,
-        now=datetime.now(ZoneInfo("Europe/Moscow")),
-    )
-
-
-progress_widgets = ProgressWidgets(
-    access=lambda user_id, username: has_internal_access(user_id, username),
-    months=progress_months, snapshot=progress_widget_snapshot,
-    get_setting=lambda key: materials_db.get_setting(key),
-    set_setting=lambda key, value: materials_db.set_setting(key, value),
-)
-
-
 def progress_refresh_keyboard(month: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="🔄 Обновить", callback_data=f"progress:refresh:{month}")
@@ -2300,34 +1083,6 @@ async def command_sales_progress(message: Message) -> None:
         "🎯 <b>Прогресс отдела продаж</b>\n\nВыберите месяц:",
         reply_markup=progress_month_keyboard(),
     )
-
-
-@router.message(Command("progress2"))
-async def command_sales_progress_widget(message: Message) -> None:
-    if not message.from_user or not has_internal_access(message.from_user.id, message.from_user.username):
-        return
-    if message.chat.type != "private":
-        await message.answer("Виджет /progress2 доступен в личке с ботом. Здесь используйте /progress.")
-        return
-    try:
-        if await progress_widgets.send(message):
-            return
-    except Exception as error:
-        logging.warning("Progress widget failed (%s)", type(error).__name__)
-    await message.answer("Не удалось открыть виджет. Обычный отчёт доступен по /progress.")
-
-
-@router.callback_query(F.data == "progress:text")
-async def progress_text_fallback(callback: CallbackQuery) -> None:
-    if not has_internal_access(callback.from_user.id, callback.from_user.username):
-        await callback.answer("Доступно только сотрудникам.", show_alert=True)
-        return
-    await callback.answer()
-    if callback.message:
-        await callback.message.answer(
-            "🎯 <b>Прогресс отдела продаж</b>\n\nВыберите месяц:",
-            reply_markup=progress_month_keyboard(),
-        )
 
 
 async def show_sales_progress(callback: CallbackQuery, month: str, *, force: bool) -> None:
@@ -2592,59 +1347,6 @@ async def send_public_base_prices(
         await notify_manager_about_price_request(bot, profile)
 
 
-@router.message(Command("wait"))
-async def add_wait_from_client_chat(message: Message, bot: Bot) -> None:
-    if message.chat.type not in {"group", "supergroup"} or not message.from_user:
-        await message.answer(
-            "Команда <code>/wait</code> используется непосредственно в клиентском чате.\n\n"
-            "Пример: <code>/wait картридж Vaporesso XROS 0.6 2мл</code>"
-        )
-        return
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) < 2 or len(parts[1].strip()) < 2:
-        await message.reply(
-            "После команды укажите товар. Например:\n"
-            "<code>/wait картридж Vaporesso XROS 0.6 2мл</code>"
-        )
-        return
-    query, separator, explicit_comment = parts[1].partition("|")
-    query = query.strip()
-    comment = explicit_comment.strip() if separator else ""
-    if not comment and message.reply_to_message:
-        comment = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
-    if len(query) < 2:
-        await message.reply("После команды укажите название ожидаемого товара.")
-        return
-    if len(query) > 200:
-        await message.reply("Описание слишком длинное. Оставьте бренд, модель и важные характеристики.")
-        return
-    title = clean_client_title(message.chat.title or str(message.chat.id))
-    materials_db.upsert_client_chat(message.chat.id, title, message.chat.type, True)
-    entry = materials_db.add_wait_entry(
-        message.chat.id, title, message.from_user.id, message.from_user.full_name, query,
-        message.message_id, comment[:500],
-    )
-    me = await bot.get_me()
-    private_url = f"https://t.me/{me.username}?start=wait_{entry.id}"
-    try:
-        await bot.send_message(
-            entry.manager_id,
-            wait_entry_text(entry)
-            + "\n\nПроверьте запрос и при необходимости добавьте комментарий.",
-            reply_markup=wait_entry_keyboard(entry),
-        )
-        private_note = "Карточка отправлена менеджеру в личный диалог."
-    except Exception:
-        logging.exception("Не удалось открыть ожидание %s в личном диалоге", entry.id)
-        private_note = "Нажмите кнопку ниже и запустите личный диалог с ботом."
-    await message.reply(
-        "🔔 <b>Запрос сохранён</b>\n\n" + private_note,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✏️ Дооформить в личном чате", url=private_url)]
-        ]),
-    )
-
-
 @router.callback_query(F.data == "main:menu")
 async def callback_menu(callback: CallbackQuery, state: FSMContext) -> None:
     await cleanup_pending_excel(state)
@@ -2795,677 +1497,6 @@ async def change_page(callback: CallbackQuery) -> None:
 def money(value: Decimal) -> str:
     quantized = value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     return f"{quantized:,.2f}".replace(",", " ").replace(".", ",")
-
-
-def discounted(value: Decimal, percent: int) -> Decimal:
-    return value * (Decimal(100 - percent) / Decimal(100))
-
-
-def payment_price(value: Decimal, percent: int) -> str:
-    return f"<b>{money(discounted(value, percent))} ₽</b>" if value > 0 else "—"
-
-
-def variant_word(count: int) -> str:
-    if count % 10 == 1 and count % 100 != 11:
-        return "вариант"
-    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
-        return "варианта"
-    return "вариантов"
-
-
-def price_group_label(display_name: str, category_name: str) -> str:
-    label = f"{display_name} · {category_name}"
-    return label if len(label) <= 64 else f"{label[:61]}..."
-
-
-def price_search_keyboard(group_ids: list[int], page: int) -> InlineKeyboardMarkup:
-    summaries = {group.callback_id: group for group in prices_db.group_summaries()}
-    available = [summaries[group_id] for group_id in group_ids if group_id in summaries]
-    page_count = max(1, (len(available) + PRICE_GROUPS_PER_PAGE - 1) // PRICE_GROUPS_PER_PAGE)
-    page = max(0, min(page, page_count - 1))
-    start = page * PRICE_GROUPS_PER_PAGE
-    rows = [
-        [
-            InlineKeyboardButton(
-                text=price_group_label(group.display_name, group.category_name),
-                callback_data=f"price:g:{group.callback_id}",
-            )
-        ]
-        for group in available[start : start + PRICE_GROUPS_PER_PAGE]
-    ]
-    back = f"price:r:{page - 1}" if page > 0 else None
-    forward = f"price:r:{page + 1}" if page + 1 < page_count else None
-    if back or forward:
-        rows.append(compact_nav(back, forward_data=forward, home=False))
-    rows.extend([
-        [
-            InlineKeyboardButton(text="➕ Добавить все", callback_data="price:add_all"),
-            InlineKeyboardButton(text="🧺 Подборка", callback_data="price:cart"),
-        ],
-        compact_nav(search_data="main:prices"),
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def price_search_text(total: int, page: int) -> str:
-    page_count = max(1, (total + PRICE_GROUPS_PER_PAGE - 1) // PRICE_GROUPS_PER_PAGE)
-    page = max(0, min(page, page_count - 1))
-    text = f"🔎 <b>Подходящих групп: {total}</b>"
-    if page_count > 1:
-        text += f"\nСтраница <b>{page + 1}</b> из <b>{page_count}</b>"
-    return f"{text}\n\nВыберите нужную:"
-
-
-def price_item_label(name: str) -> str:
-    return name if len(name) <= 64 else f"{name[:61]}..."
-
-
-def price_item_search_keyboard(item_ids: list[int], page: int) -> InlineKeyboardMarkup:
-    summaries = {item.callback_id: item for item in prices_db.item_summaries()}
-    available = [summaries[item_id] for item_id in item_ids if item_id in summaries]
-    page_count = max(1, (len(available) + PRICE_ITEMS_PER_PAGE - 1) // PRICE_ITEMS_PER_PAGE)
-    page = max(0, min(page, page_count - 1))
-    start = page * PRICE_ITEMS_PER_PAGE
-    rows = [[InlineKeyboardButton(
-        text=price_item_label(item.name), callback_data=f"price:i:{item.callback_id}"
-    )] for item in available[start : start + PRICE_ITEMS_PER_PAGE]]
-    back = f"price:ir:{page - 1}" if page > 0 else None
-    forward = f"price:ir:{page + 1}" if page + 1 < page_count else None
-    if back or forward:
-        rows.append(compact_nav(back, forward_data=forward, home=False))
-    rows.append(compact_nav(search_data="main:prices"))
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def price_item_search_text(total: int, page: int) -> str:
-    page_count = max(1, (total + PRICE_ITEMS_PER_PAGE - 1) // PRICE_ITEMS_PER_PAGE)
-    page = max(0, min(page, page_count - 1))
-    text = f"🔎 <b>Подходящих позиций: {total}</b>"
-    if page_count > 1:
-        text += f"\nСтраница <b>{page + 1}</b> из <b>{page_count}</b>"
-    return f"{text}\n\nВыберите товар, чтобы увидеть цены:"
-
-
-def format_price_group(details: GroupDetails) -> str:
-    lines = [
-        f"💰 <b>{html.escape(details.summary.display_name)}</b>",
-        f"Категория: <b>{html.escape(details.summary.category_name)}</b>",
-        f"Уникальных вариантов: <b>{details.unique_variants}</b>",
-        "",
-        "📦 <b>Ассортимент в прайсе</b>",
-    ]
-    count = details.summary.warehouse_counts.get(PRICE_SOURCE, 0)
-    lines.append(f"Вариантов: <b>{count}</b> {variant_word(count)}")
-    lines.extend(["", "💳 <b>Цены внутри группы</b>"])
-    if len(details.tiers) > 1:
-        cash_values = [tier.cash for tier in details.tiers if tier.cash > 0]
-        cashless_values = [tier.cashless for tier in details.tiers if tier.cashless > 0]
-        lines.append("В этой группе цены зависят от конкретной позиции.")
-        if cash_values:
-            lines.append(f"• Нал — <b>от {money(min(cash_values))} до {money(max(cash_values))} ₽</b>")
-        else:
-            lines.append("• Нал —")
-        if cashless_values:
-            lines.append(
-                f"• Безнал — <b>от {money(min(cashless_values))} до {money(max(cashless_values))} ₽</b>"
-            )
-        else:
-            lines.append("• Безнал —")
-        lines.extend([
-            "",
-            "Откройте <b>«Позиции и цены»</b>, чтобы выбрать нужную модель или характеристику.",
-        ])
-        return "\n".join(lines)
-    for number, tier in enumerate(details.tiers, 1):
-        if len(details.tiers) > 1:
-            lines.extend([
-                "",
-                f"<b>Ценовой уровень {number}</b> · {tier.variant_count} {variant_word(tier.variant_count)}",
-            ])
-        for percent in (0, 5, 10, 15):
-            label = "Без скидки" if percent == 0 else f"Скидка {percent}%"
-            lines.extend([
-                "",
-                f"<b>{label}</b>",
-                f"• Нал — {payment_price(tier.cash, percent)}",
-                f"• Безнал — {payment_price(tier.cashless, percent)}",
-            ])
-    return "\n".join(lines)
-
-
-def format_price_variants(summary, variants, page: int) -> str:
-    page_count = max(1, (len(variants) + PRICE_VARIANTS_PER_PAGE - 1) // PRICE_VARIANTS_PER_PAGE)
-    page = max(0, min(page, page_count - 1))
-    start = page * PRICE_VARIANTS_PER_PAGE
-    shown = variants[start : start + PRICE_VARIANTS_PER_PAGE]
-    lines = [
-        f"📋 <b>{html.escape(summary.display_name)}</b>",
-        f"Позиций: <b>{len(variants)}</b>",
-    ]
-    if page_count > 1:
-        lines.append(f"Страница <b>{page + 1}</b> из <b>{page_count}</b>")
-    for number, variant in enumerate(shown, start=start + 1):
-        lines.extend([
-            "",
-            f"<b>{number}.</b> {html.escape(variant.name)}",
-        ])
-        prices = variant.warehouse_prices.get(PRICE_SOURCE)
-        if prices:
-            cash, cashless = prices
-            lines.extend([
-                f"Нал {payment_price(cash, 0)} · Безнал {payment_price(cashless, 0)}",
-            ])
-    return "\n".join(lines)
-
-
-def format_price_item(item) -> str:
-    lines = [
-        f"💰 <b>{html.escape(item.name)}</b>",
-        f"Группа: <b>{html.escape(item.group_name)}</b>",
-        f"Категория: <b>{html.escape(item.category_name)}</b>",
-        "",
-        "💳 <b>Цены</b>",
-    ]
-    prices = item.warehouse_prices.get(PRICE_SOURCE)
-    if prices:
-        cash, cashless = prices
-        for percent in (0, 5, 10, 15):
-            label = "Базовая" if percent == 0 else f"−{percent}%"
-            lines.append(
-                f"{label}: нал {payment_price(cash, percent)} · "
-                f"безнал {payment_price(cashless, percent)}"
-            )
-    return "\n".join(lines)
-
-
-def wait_match_score(query: str, group_name: str, item_name: str) -> float:
-    """Match a manager's human description without relying on a product code."""
-    query_tokens = normalize_price_text(query).split()
-    candidate = normalize_price_text(f"{group_name} {item_name}")
-    candidate_tokens = candidate.split()
-    if not query_tokens or not candidate_tokens:
-        return 0.0
-    # Категория — обязательное условие. Это не даёт запросу «картриджи XROS»
-    # совпасть с устройствами XROS, а жидкостям OGGO — с ароматизаторами OGGO.
-    category_rules = (
-        (("жидкост",), ("жидкост",)),
-        (("картридж",), ("картридж",)),
-        (("ароматизатор", "аромамикс", "конструктор"), ("ароматизатор", "конструктор")),
-        (("однораз",), ("однораз",)),
-    )
-    for query_markers, candidate_markers in category_rules:
-        if any(token.startswith(query_markers) for token in query_tokens):
-            if not any(token.startswith(candidate_markers) for token in candidate_tokens):
-                return 0.0
-            break
-    scores = []
-    for token in query_tokens:
-        if token in candidate_tokens:
-            score = 1.0
-        elif token in candidate:
-            score = 0.94
-        elif any(char.isdigit() for char in token):
-            # Модель, объём и сопротивление должны совпадать точно.
-            return 0.0
-        else:
-            score = max(SequenceMatcher(None, token, word).ratio() for word in candidate_tokens)
-        threshold = 0.82 if len(token) <= 2 else 0.68
-        if score < threshold:
-            return 0.0
-        scores.append(score)
-    return sum(scores) / len(scores)
-
-
-async def notify_waitlist_matches(bot: Bot, reports: dict[str, dict] | None) -> int:
-    """Notify managers immediately after the common price has been applied."""
-    if not reports:
-        return 0
-    arrivals = []
-    for warehouse, report in reports.items():
-        if warehouse not in WAREHOUSES:
-            continue
-        for item in report.get("added", []):
-            arrivals.append((warehouse, item))
-    if not arrivals:
-        return 0
-    sent = 0
-    for entry in materials_db.list_wait_entries(active_only=True):
-        matches = {}
-        for warehouse, item in arrivals:
-            search_group = f"{item.get('category', '')} {item['group']}"
-            score = wait_match_score(entry.query, search_group, item["name"])
-            if not score:
-                continue
-            item_key = normalize_price_text(item["name"])
-            price_signature = f"{PRICE_SOURCE}|{item_key}"
-            if materials_db.wait_match_seen(entry.id, price_signature):
-                continue
-            match = matches.setdefault(item_key, {
-                "name": item["name"], "group": item["group"],
-                "category": item.get("category", ""), "score": score,
-                "prices": {}, "signatures": set(),
-            })
-            match["score"] = max(match["score"], score)
-            match["prices"] = (Decimal(item["cash"]), Decimal(item["cashless"]))
-            match["signatures"].add(price_signature)
-        if not matches:
-            continue
-        group_wait = not any(char.isdigit() for char in normalize_price_text(entry.query))
-        selected = sorted(matches.items(), key=lambda value: (-value[1]["score"], value[1]["name"]))
-        if not group_wait:
-            selected = selected[:1]
-        payload_items = []
-        for _, item in selected:
-            payload_items.append({"name": item["name"]})
-        payload = {
-            "count": len(selected),
-            "items": payload_items,
-            "categories": sorted({item.get("category", "") for _, item in selected if item.get("category")}),
-        }
-        materials_db.set_wait_last_match(entry.id, payload)
-        updated_entry = materials_db.get_wait_entry(entry.id)
-        buttons = []
-        chat_url = wait_chat_url(updated_entry)
-        if chat_url:
-            buttons.append([InlineKeyboardButton(text="➡️ Перейти в чат клиента", url=chat_url)])
-        buttons.extend([
-            [
-                InlineKeyboardButton(text="📋 Подробнее", callback_data=f"wait:arrival:{entry.id}"),
-                InlineKeyboardButton(text="✉️ Сообщение", callback_data=f"wait:message:{entry.id}"),
-            ],
-            [
-                InlineKeyboardButton(text="✅ Сообщили", callback_data=f"wait:done:{entry.id}", style="success"),
-                InlineKeyboardButton(text="⏳ Оставить", callback_data=f"wait:keep:{entry.id}"),
-            ],
-        ])
-        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-        heading = (
-            "🔔 <b>Поступила ожидаемая группа товаров</b>"
-            if group_wait else "🔔 <b>Возможно, приехал ожидаемый товар</b>"
-        )
-        lines = [
-            heading, "", f"Клиент: <b>{html.escape(clean_client_title(entry.client_title))}</b>",
-            f"Ожидали: <b>{html.escape(entry.query)}</b>",
-        ]
-        if entry.comment:
-            lines.append(f"Комментарий: {html.escape(entry.comment)}")
-        lines.extend(["", f"Подходящих новых позиций: <b>{len(selected)}</b>"])
-        lines.extend(["", "Откройте подробности или подготовьте сообщение клиенту."])
-        try:
-            await bot.send_message(
-                entry.manager_id,
-                "\n".join(lines),
-                reply_markup=keyboard,
-            )
-        except Exception:
-            logging.exception("Не удалось уведомить менеджера %s об ожидании %s", entry.manager_id, entry.id)
-            continue
-        for _, item in selected:
-            for signature in item["signatures"]:
-                materials_db.record_wait_match(entry.id, signature)
-        sent += 1
-    return sent
-
-
-def waitlist_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    entries = materials_db.list_wait_entries(manager_id=user_id, active_only=True)
-    rows = [[InlineKeyboardButton(text="➕ Добавить ожидание", callback_data="wait:new")]]
-    rows.extend([[InlineKeyboardButton(
-        text=f"🔔 {clean_client_title(entry.client_title)[:22]} · {entry.query[:28]}",
-        callback_data=f"wait:open:{entry.id}",
-    )] for entry in entries[:20]])
-    rows.append(compact_nav())
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def waitlist_text(user_id: int) -> str:
-    entries = materials_db.list_wait_entries(manager_id=user_id, active_only=True)
-    if not entries:
-        return (
-            "🔔 <b>Лист ожидания пока пуст</b>\n\n"
-            "Чтобы зафиксировать запрос, напишите непосредственно в клиентском чате:\n\n"
-            "<code>/wait картридж Vaporesso XROS 0.6 2мл</code>\n\n"
-            "Либо нажмите <b>«Добавить ожидание»</b>, если клиентского чата нет."
-        )
-    shown = entries[:20]
-    blocks = ["🔔 <b>Мой лист ожидания</b>"]
-    for number, entry in enumerate(shown, 1):
-        query = f"{entry.query[:100]}{'…' if len(entry.query) > 100 else ''}"
-        comment = f"\n💬 {html.escape(entry.comment[:100])}" if entry.comment else ""
-        blocks.append(
-            f"<b>{number}. {html.escape(clean_client_title(entry.client_title))}</b>\n"
-            f"{html.escape(query)}{comment}"
-        )
-    if len(entries) > len(shown):
-        blocks.append(f"Показаны последние {len(shown)} из {len(entries)} запросов.")
-    blocks.append(
-        "Чтобы добавить запрос, напишите в нужном клиентском чате:\n"
-        "<code>/wait название товара</code>\n\n"
-        "Комментарий можно добавить после символа <code>|</code> или ответить командой на сообщение клиента."
-    )
-    return "\n\n".join(blocks)
-
-
-def wait_chat_url(entry) -> str | None:
-    chat_id = str(entry.chat_id)
-    if chat_id.startswith("-100") and entry.source_message_id:
-        return f"https://t.me/c/{chat_id[4:]}/{entry.source_message_id}"
-    return None
-
-
-def wait_entry_text(entry) -> str:
-    mode = "Группа товаров" if not any(char.isdigit() for char in normalize_price_text(entry.query)) else "Конкретная позиция"
-    lines = [
-        "🔔 <b>Ожидание</b>", "",
-        f"Клиент: <b>{html.escape(clean_client_title(entry.client_title))}</b>",
-        f"Что ожидает: <b>{html.escape(entry.query)}</b>",
-        f"Режим: <b>{mode}</b>",
-        f"Комментарий: {html.escape(entry.comment) if entry.comment else '<i>не добавлен</i>'}",
-    ]
-    if entry.last_match:
-        lines.extend([
-            "", "✅ <b>Последнее найденное поступление</b>",
-            f"Подходящих позиций: <b>{entry.last_match.get('count', 0)}</b>",
-        ])
-    return "\n".join(lines)
-
-
-def wait_entry_keyboard(entry) -> InlineKeyboardMarkup:
-    rows = []
-    chat_url = wait_chat_url(entry)
-    if chat_url:
-        rows.append([InlineKeyboardButton(text="➡️ Перейти в чат клиента", url=chat_url)])
-    if entry.last_match:
-        rows.append([InlineKeyboardButton(
-            text="✉️ Сформировать сообщение клиенту", callback_data=f"wait:message:{entry.id}"
-        )])
-    rows.extend([
-        [
-            InlineKeyboardButton(text="✏️ Товар", callback_data=f"wait:edit_query:{entry.id}"),
-            InlineKeyboardButton(text="💬 Комментарий", callback_data=f"wait:edit_comment:{entry.id}"),
-        ],
-        [InlineKeyboardButton(text="✅ Закрыть ожидание", callback_data=f"wait:done:{entry.id}", style="success")],
-        compact_nav("main:waitlist"),
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-@router.callback_query(F.data == "main:waitlist")
-async def open_waitlist(callback: CallbackQuery) -> None:
-    await callback.message.edit_text(
-        waitlist_text(callback.from_user.id), reply_markup=waitlist_keyboard(callback.from_user.id)
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data == "wait:new")
-async def start_manual_wait(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.set_state(WaitState.new_client)
-    await callback.message.edit_text(
-        "➕ <b>Новое ожидание</b>\n\n"
-        "Введите название клиента или компании.\n\n"
-        "Например: <code>Vape Shop 24</code>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[compact_nav("main:waitlist")]),
-    )
-    await callback.answer()
-
-
-@router.message(WaitState.new_client, F.text)
-async def save_manual_wait_client(message: Message, state: FSMContext) -> None:
-    client = clean_client_title(message.text[:150])
-    await state.update_data(wait_new_client=client)
-    await state.set_state(WaitState.new_query)
-    await message.answer(
-        f"Клиент: <b>{html.escape(client)}</b>\n\n"
-        "Что ожидает клиент?\n\n"
-        "Например: <code>жидкости OGGO</code> или <code>картридж XROS 0.6 2мл</code>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[compact_nav("main:waitlist")]),
-    )
-
-
-@router.message(WaitState.new_query, F.text)
-async def save_manual_wait_query(message: Message, state: FSMContext) -> None:
-    query = message.text.strip()[:200]
-    if len(query) < 2:
-        await message.answer("Укажите более понятное название товара.")
-        return
-    await state.update_data(wait_new_query=query)
-    await state.set_state(WaitState.new_comment)
-    await message.answer(
-        "💬 Добавьте комментарий, если он нужен.\n\n"
-        "Например: <code>клиенту нужно 20 коробок</code>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Без комментария", callback_data="wait:new_finish")],
-            compact_nav("main:waitlist"),
-        ]),
-    )
-
-
-async def finish_manual_wait(message: Message, state: FSMContext, manager, comment: str = "") -> None:
-    data = await state.get_data()
-    entry = materials_db.add_wait_entry(
-        0, data["wait_new_client"], manager.id, manager.full_name,
-        data["wait_new_query"], comment=comment[:500],
-    )
-    await state.clear()
-    await message.answer("✅ <b>Ожидание создано</b>")
-    await message.answer(wait_entry_text(entry), reply_markup=wait_entry_keyboard(entry))
-
-
-@router.message(WaitState.new_comment, F.text)
-async def save_manual_wait_comment(message: Message, state: FSMContext) -> None:
-    await finish_manual_wait(message, state, message.from_user, message.text)
-
-
-@router.callback_query(F.data == "wait:new_finish")
-async def finish_manual_wait_without_comment(callback: CallbackQuery, state: FSMContext) -> None:
-    await callback.answer()
-    await finish_manual_wait(callback.message, state, callback.from_user)
-
-
-@router.callback_query(F.data.startswith("wait:open:"))
-async def open_wait_entry(callback: CallbackQuery) -> None:
-    wait_id = int(callback.data.rsplit(":", 1)[1])
-    entry = materials_db.get_wait_entry(wait_id)
-    if not entry or (entry.manager_id != callback.from_user.id and not is_admin(callback.from_user.id)):
-        await callback.answer("Ожидание недоступно.", show_alert=True)
-        return
-    await callback.message.edit_text(wait_entry_text(entry), reply_markup=wait_entry_keyboard(entry))
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("wait:edit_query:"))
-async def start_wait_query_edit(callback: CallbackQuery, state: FSMContext) -> None:
-    wait_id = int(callback.data.rsplit(":", 1)[1])
-    entry = materials_db.get_wait_entry(wait_id)
-    if not entry or entry.manager_id != callback.from_user.id:
-        await callback.answer("Ожидание недоступно.", show_alert=True)
-        return
-    await state.set_state(WaitState.edit_query)
-    await state.update_data(wait_edit_id=wait_id)
-    await callback.message.edit_text(
-        "✏️ <b>Что ожидает клиент?</b>\n\n"
-        f"Сейчас: <b>{html.escape(entry.query)}</b>\n\n"
-        "Отправьте новое описание. Например: <code>картриджи XROS</code>.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[compact_nav(f"wait:open:{wait_id}")]),
-    )
-    await callback.answer()
-
-
-@router.message(WaitState.edit_query, F.text)
-async def save_wait_query_edit(message: Message, state: FSMContext) -> None:
-    wait_id = (await state.get_data()).get("wait_edit_id")
-    entry = materials_db.update_wait_entry(wait_id, message.from_user.id, query=message.text[:200])
-    await state.clear()
-    if not entry:
-        await message.answer("Ожидание уже недоступно.", reply_markup=back_main())
-        return
-    await message.answer("✅ Описание обновлено.")
-    await message.answer(wait_entry_text(entry), reply_markup=wait_entry_keyboard(entry))
-
-
-@router.callback_query(F.data.startswith("wait:edit_comment:"))
-async def start_wait_comment_edit(callback: CallbackQuery, state: FSMContext) -> None:
-    wait_id = int(callback.data.rsplit(":", 1)[1])
-    entry = materials_db.get_wait_entry(wait_id)
-    if not entry or entry.manager_id != callback.from_user.id:
-        await callback.answer("Ожидание недоступно.", show_alert=True)
-        return
-    await state.set_state(WaitState.edit_comment)
-    await state.update_data(wait_edit_id=wait_id)
-    await callback.message.edit_text(
-        "💬 <b>Комментарий к ожиданию</b>\n\n"
-        "Отправьте новый комментарий. Чтобы удалить его, отправьте <code>-</code>.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[compact_nav(f"wait:open:{wait_id}")]),
-    )
-    await callback.answer()
-
-
-@router.message(WaitState.edit_comment, F.text)
-async def save_wait_comment_edit(message: Message, state: FSMContext) -> None:
-    wait_id = (await state.get_data()).get("wait_edit_id")
-    comment = "" if message.text.strip() == "-" else message.text[:500]
-    entry = materials_db.update_wait_entry(wait_id, message.from_user.id, comment=comment)
-    await state.clear()
-    if not entry:
-        await message.answer("Ожидание уже недоступно.", reply_markup=back_main())
-        return
-    await message.answer("✅ Комментарий обновлён.")
-    await message.answer(wait_entry_text(entry), reply_markup=wait_entry_keyboard(entry))
-
-
-@router.callback_query(F.data.startswith("wait:arrival:"))
-async def show_wait_arrival(callback: CallbackQuery) -> None:
-    wait_id = int(callback.data.rsplit(":", 1)[1])
-    entry = materials_db.get_wait_entry(wait_id)
-    if not entry or not entry.last_match or (
-        entry.manager_id != callback.from_user.id and not is_admin(callback.from_user.id)
-    ):
-        await callback.answer("Подробности поступления недоступны.", show_alert=True)
-        return
-    lines = [
-        "📋 <b>Поступление по ожиданию</b>", "",
-        f"Клиент: <b>{html.escape(clean_client_title(entry.client_title))}</b>",
-        f"Запрос: <b>{html.escape(entry.query)}</b>", "",
-    ]
-    items = entry.last_match.get("items", [])
-    for number, item in enumerate(items[:25], 1):
-        lines.append(f"<b>{number}.</b> {html.escape(item['name'])}")
-    if len(items) > 25:
-        lines.extend(["", f"И ещё позиций: <b>{len(items) - 25}</b>"])
-    await callback.message.edit_text("\n\n".join(lines), reply_markup=wait_entry_keyboard(entry))
-    await callback.answer()
-
-
-def client_wait_message(entry) -> str:
-    match = entry.last_match or {}
-    group_wait = not any(char.isdigit() for char in normalize_price_text(entry.query))
-    if group_wait:
-        categories = match.get("categories", [])
-        category = categories[0] if len(categories) == 1 else ""
-        query = entry.query.strip()
-        if category == "Жидкости":
-            tail = re.sub(r"^жидкост(?:ь|и)\s*", "", query, flags=re.IGNORECASE).strip()
-            subject = f"жидкости {tail}".strip()
-            assortment = "разные линейки и вкусы"
-        elif category == "Одноразовые системы":
-            tail = re.sub(r"^(?:одноразовые\s+системы|одноразки)\s*", "", query, flags=re.IGNORECASE).strip()
-            subject = f"одноразовые системы {tail}".strip()
-            assortment = "разные модели и вкусы"
-        elif category == "Электронные системы":
-            tail = re.sub(r"^(?:устройства|электронные\s+системы)\s*", "", query, flags=re.IGNORECASE).strip()
-            subject = f"устройства {tail}".strip()
-            assortment = "разные модели и цвета"
-        elif category in {"Картриджи", "Расходники"} and "картридж" in normalize_price_text(query):
-            tail = re.sub(r"^картридж(?:и)?\s*", "", query, flags=re.IGNORECASE).strip()
-            subject = f"картриджи {tail}".strip()
-            assortment = "варианты с разным сопротивлением и объёмом"
-        elif len(categories) > 1:
-            subject = f"продукция {query}"
-            assortment = "разные линейки и варианты"
-        else:
-            subject = query
-            assortment = "разные варианты"
-        text = (
-            f"Добрый день! К нам поступили {subject} — в наличии {assortment}. "
-            "Подскажите, товар ещё нужен? Если да, отправим цены и покажем, что сейчас есть в наличии."
-        )
-    else:
-        item_name = entry.query[:1].upper() + entry.query[1:]
-        text = (
-            f"Добрый день! {item_name} снова в наличии. "
-            "Подскажите, товар ещё нужен? Если да, отправим цены."
-        )
-    return text
-
-
-@router.callback_query(F.data.startswith("wait:message:"))
-async def prepare_client_wait_message(callback: CallbackQuery) -> None:
-    wait_id = int(callback.data.rsplit(":", 1)[1])
-    entry = materials_db.get_wait_entry(wait_id)
-    if not entry or not entry.last_match or (
-        entry.manager_id != callback.from_user.id and not is_admin(callback.from_user.id)
-    ):
-        await callback.answer("Сначала должно быть найдено поступление.", show_alert=True)
-        return
-    text = client_wait_message(entry)
-    rows = []
-    chat_url = wait_chat_url(entry)
-    if chat_url:
-        rows.append([InlineKeyboardButton(text="➡️ Перейти в чат клиента", url=chat_url)])
-    rows.append(compact_nav(f"wait:open:{entry.id}"))
-    await callback.message.answer(
-        "✉️ <b>Готовое сообщение клиенту</b>\n\n"
-        "Нажмите на текст, чтобы скопировать его:\n\n"
-        f"<pre>{html.escape(text)}</pre>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("wait:done:"))
-async def close_wait_entry(callback: CallbackQuery) -> None:
-    try:
-        wait_id = int(callback.data.rsplit(":", 1)[1])
-    except ValueError:
-        await callback.answer("Некорректный запрос.", show_alert=True)
-        return
-    manager_id = None if is_admin(callback.from_user.id) else callback.from_user.id
-    if not materials_db.close_wait_entry(wait_id, manager_id):
-        await callback.answer("Запрос уже закрыт или принадлежит другому менеджеру.", show_alert=True)
-        return
-    await callback.answer("Ожидание закрыто")
-    if callback.message.text and "Мой лист ожидания" in callback.message.text:
-        await callback.message.edit_text(
-            waitlist_text(callback.from_user.id), reply_markup=waitlist_keyboard(callback.from_user.id)
-        )
-    else:
-        await callback.message.edit_text(
-            "✅ <b>Ожидание закрыто</b>",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[compact_nav("main:waitlist")]),
-        )
-
-
-@router.callback_query(F.data.startswith("wait:keep:"))
-async def keep_wait_entry(callback: CallbackQuery) -> None:
-    wait_id = int(callback.data.rsplit(":", 1)[1])
-    entry = materials_db.get_wait_entry(wait_id)
-    if not entry or (entry.manager_id != callback.from_user.id and not is_admin(callback.from_user.id)):
-        await callback.answer("Этот запрос вам недоступен.", show_alert=True)
-        return
-    await callback.answer("Ожидание оставлено активным")
-
-
-def price_variants_keyboard(callback_id: int, page: int, total: int) -> InlineKeyboardMarkup:
-    page_count = max(1, (total + PRICE_VARIANTS_PER_PAGE - 1) // PRICE_VARIANTS_PER_PAGE)
-    back = f"price:v:{callback_id}:{page - 1}" if page > 0 else None
-    forward = f"price:v:{callback_id}:{page + 1}" if page + 1 < page_count else None
-    rows = [compact_nav(back, forward_data=forward, home=False)] if back or forward else []
-    rows.extend([
-        [InlineKeyboardButton(text="💰 Вернуться к ценам", callback_data=f"price:g:{callback_id}")],
-        compact_nav("price:back", search_data="main:prices"),
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def downloadable_prices_keyboard() -> InlineKeyboardMarkup:
@@ -4425,358 +2456,6 @@ async def send_price_file(callback: CallbackQuery) -> None:
         )
 
 
-@router.callback_query(F.data == "main:prices")
-async def open_price_search(callback: CallbackQuery, state: FSMContext) -> None:
-    if not prices_db.import_statuses():
-        await callback.answer("Прайсы пока не загружены.", show_alert=True)
-        return
-    await state.set_state(AppState.price_search)
-    await state.update_data(price_result_ids=[], price_result_page=0)
-    await callback.message.edit_text(
-        "💰 <b>Цены и ассортимент</b>\n\n"
-        "Введите название товарной группы. Можно использовать бренд, модель, категорию "
-        "или их часть — точное совпадение не требуется.\n\n"
-        "Например: <code>OGGO VLIQ</code> или <code>Dojo 12000</code>",
-        reply_markup=back_main(),
-    )
-    await callback.answer()
-
-
-@router.message(AppState.price_search, F.text)
-async def search_prices(message: Message, state: FSMContext) -> None:
-    query = message.text.strip()
-    if len(query) > 200:
-        await message.answer("⚠️ Запрос слишком длинный. Укажите только товарную группу.", reply_markup=back_main())
-        return
-    normalized_query = normalize_price_text(query)
-    has_specification = any(char.isdigit() for char in normalized_query)
-    item_results = prices_db.search_items(query) if has_specification else []
-    # Числа в запросе обычно означают сопротивление, объём или модель. В таком
-    # случае показываем конкретные позиции, но не используем товарный код в поиске.
-    specific_item_search = has_specification and 1 <= len(item_results) <= 20
-    if specific_item_search:
-        item_ids = [item.callback_id for item in item_results]
-        await state.update_data(
-            price_item_result_ids=item_ids,
-            price_item_result_page=0,
-            price_result_kind="items",
-        )
-        await message.answer(
-            price_item_search_text(len(item_ids), 0),
-            reply_markup=price_item_search_keyboard(item_ids, 0),
-        )
-        return
-
-    groups = prices_db.search_groups(query)
-    if not groups:
-        await message.answer(
-            "🤷 <b>Товарная группа не найдена</b>\n\n"
-            "Попробуйте сократить запрос, проверить название бренда или указать модель.",
-            reply_markup=back_main(),
-        )
-        return
-    group_ids = [group.callback_id for group in groups]
-    await state.update_data(price_result_ids=group_ids, price_result_page=0, price_result_kind="groups")
-    await message.answer(
-        price_search_text(len(groups), 0),
-        reply_markup=price_search_keyboard(group_ids, 0),
-    )
-
-
-@router.callback_query(F.data.startswith("price:r:"))
-async def change_price_results_page(callback: CallbackQuery, state: FSMContext) -> None:
-    try:
-        page = int(callback.data.rsplit(":", 1)[1])
-    except ValueError:
-        await callback.answer("Некорректная страница.", show_alert=True)
-        return
-    group_ids = (await state.get_data()).get("price_result_ids", [])
-    if not group_ids:
-        await callback.answer("Выполните поиск ещё раз.", show_alert=True)
-        return
-    await state.update_data(price_result_page=page)
-    await callback.message.edit_text(
-        price_search_text(len(group_ids), page),
-        reply_markup=price_search_keyboard(group_ids, page),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("price:ir:"))
-async def change_price_item_results_page(callback: CallbackQuery, state: FSMContext) -> None:
-    try:
-        page = int(callback.data.rsplit(":", 1)[1])
-    except ValueError:
-        await callback.answer("Некорректная страница.", show_alert=True)
-        return
-    item_ids = (await state.get_data()).get("price_item_result_ids", [])
-    if not item_ids:
-        await callback.answer("Выполните поиск ещё раз.", show_alert=True)
-        return
-    await state.update_data(price_item_result_page=page)
-    await callback.message.edit_text(
-        price_item_search_text(len(item_ids), page),
-        reply_markup=price_item_search_keyboard(item_ids, page),
-    )
-    await callback.answer()
-
-
-@router.message(AppState.price_search)
-async def price_non_text(message: Message) -> None:
-    await message.answer("Отправьте название товара обычным текстом.", reply_markup=back_main())
-
-
-@router.callback_query(F.data.startswith("price:g:"))
-async def show_price_group(callback: CallbackQuery, state: FSMContext) -> None:
-    try:
-        callback_id = int(callback.data.rsplit(":", 1)[1])
-    except ValueError:
-        await callback.answer("Некорректный запрос.", show_alert=True)
-        return
-    if not await render_price_group(callback.message, callback_id, state):
-        await callback.answer("Прайс обновился. Выполните поиск ещё раз.", show_alert=True)
-        return
-    await callback.answer()
-
-
-async def render_price_group(message: Message, callback_id: int, state: FSMContext) -> bool:
-    details = prices_db.group_details(callback_id)
-    if not details:
-        return False
-    selected_ids = set((await state.get_data()).get("price_selected_ids", []))
-    selected = callback_id in selected_ids
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="📋 Позиции", callback_data=f"price:v:{callback_id}:0"),
-            InlineKeyboardButton(
-                text="✅ В подборке" if selected else "➕ В подборку",
-                callback_data=f"price:remove:{callback_id}" if selected else f"price:add:{callback_id}",
-            ),
-        ],
-        compact_nav("price:back", search_data="main:prices"),
-    ])
-    text = format_price_group(details)
-    if len(text) <= 4000:
-        await message.edit_text(text, reply_markup=keyboard)
-    else:
-        await message.edit_text(
-            f"💰 <b>{html.escape(details.summary.display_name)}</b>\n\n"
-            "В группе много ценовых уровней — отправляю подробный расчёт отдельным сообщением.",
-            reply_markup=keyboard,
-        )
-        await message.answer(text)
-    return True
-
-
-@router.callback_query(F.data == "price:back")
-async def back_to_price_results(callback: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    group_ids = data.get("price_result_ids", [])
-    page = data.get("price_result_page", 0)
-    if not group_ids:
-        await callback.answer("Результаты поиска уже недоступны. Выполните поиск ещё раз.", show_alert=True)
-        return
-    await callback.message.edit_text(
-        price_search_text(len(group_ids), page),
-        reply_markup=price_search_keyboard(group_ids, page),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data == "price:item_back")
-async def back_to_price_item_results(callback: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    item_ids = data.get("price_item_result_ids", [])
-    page = data.get("price_item_result_page", 0)
-    if not item_ids:
-        await callback.answer("Результаты поиска уже недоступны. Выполните поиск ещё раз.", show_alert=True)
-        return
-    await callback.message.edit_text(
-        price_item_search_text(len(item_ids), page),
-        reply_markup=price_item_search_keyboard(item_ids, page),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("price:i:"))
-async def show_price_item(callback: CallbackQuery) -> None:
-    try:
-        callback_id = int(callback.data.rsplit(":", 1)[1])
-    except ValueError:
-        await callback.answer("Некорректный товар.", show_alert=True)
-        return
-    item = prices_db.item_details(callback_id)
-    if not item:
-        await callback.answer("Прайс обновился. Выполните поиск ещё раз.", show_alert=True)
-        return
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        compact_nav("price:item_back", search_data="main:prices"),
-    ])
-    await callback.message.edit_text(format_price_item(item), reply_markup=keyboard)
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("price:add:"))
-async def add_price_group(callback: CallbackQuery, state: FSMContext) -> None:
-    try:
-        callback_id = int(callback.data.rsplit(":", 1)[1])
-    except ValueError:
-        await callback.answer("Некорректный товар.", show_alert=True)
-        return
-    data = await state.get_data()
-    selected = list(dict.fromkeys([*data.get("price_selected_ids", []), callback_id]))
-    if len(selected) > MAX_SELECTED_PRICE_GROUPS:
-        await callback.answer(f"В подборку можно добавить до {MAX_SELECTED_PRICE_GROUPS} групп.", show_alert=True)
-        return
-    await state.update_data(price_selected_ids=selected)
-    await callback.answer(f"Добавлено в подборку: {len(selected)}")
-    await render_price_group(callback.message, callback_id, state)
-
-
-@router.callback_query(F.data.startswith("price:remove:"))
-async def remove_price_group(callback: CallbackQuery, state: FSMContext) -> None:
-    try:
-        callback_id = int(callback.data.rsplit(":", 1)[1])
-    except ValueError:
-        await callback.answer("Некорректный товар.", show_alert=True)
-        return
-    data = await state.get_data()
-    selected = [value for value in data.get("price_selected_ids", []) if value != callback_id]
-    await state.update_data(price_selected_ids=selected)
-    await callback.answer("Удалено из подборки")
-    await render_price_group(callback.message, callback_id, state)
-
-
-@router.callback_query(F.data == "price:add_all")
-async def add_all_price_results(callback: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    result_ids = data.get("price_result_ids", [])
-    selected = list(dict.fromkeys([*data.get("price_selected_ids", []), *result_ids]))
-    truncated = len(selected) > MAX_SELECTED_PRICE_GROUPS
-    selected = selected[:MAX_SELECTED_PRICE_GROUPS]
-    await state.update_data(price_selected_ids=selected)
-    message = f"Добавлено в подборку: {len(selected)}"
-    if truncated:
-        message += f" (достигнут лимит {MAX_SELECTED_PRICE_GROUPS})"
-    await callback.answer(message, show_alert=True)
-
-
-def price_cart_keyboard(selected_ids: list[int]) -> InlineKeyboardMarkup:
-    summaries = {group.callback_id: group for group in prices_db.group_summaries()}
-    rows = [
-        [InlineKeyboardButton(
-            text=f"❌ {price_group_label(summaries[value].display_name, summaries[value].category_name)}",
-            callback_data=f"price:cart_remove:{value}",
-            style="danger",
-        )]
-        for value in selected_ids if value in summaries
-    ]
-    if rows:
-        rows.extend([
-            [
-                InlineKeyboardButton(text="📄 Базовый", callback_data="price:export:0"),
-                InlineKeyboardButton(text="📄 Скидка −10%", callback_data="price:export:10"),
-            ],
-            [InlineKeyboardButton(text="🗑 Очистить подборку", callback_data="price:cart_clear", style="danger")],
-        ])
-    rows.append(compact_nav("price:back", search_data="main:prices"))
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-@router.callback_query(F.data == "price:cart")
-async def show_price_cart(callback: CallbackQuery, state: FSMContext) -> None:
-    selected = (await state.get_data()).get("price_selected_ids", [])
-    text = (
-        f"🧺 <b>Подборка для прайса</b>\n\nВыбрано товарных групп: <b>{len(selected)}</b>\n\n"
-        "Нажмите на товар, чтобы удалить его, либо сформируйте Excel-файл."
-        if selected else
-        "🧺 <b>Подборка пока пуста</b>\n\nДобавьте одну группу из карточки товара или все результаты поиска целиком."
-    )
-    await callback.message.edit_text(text, reply_markup=price_cart_keyboard(selected))
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("price:cart_remove:"))
-async def remove_from_price_cart(callback: CallbackQuery, state: FSMContext) -> None:
-    try:
-        callback_id = int(callback.data.rsplit(":", 1)[1])
-    except ValueError:
-        await callback.answer("Некорректный товар.", show_alert=True)
-        return
-    data = await state.get_data()
-    await state.update_data(price_selected_ids=[v for v in data.get("price_selected_ids", []) if v != callback_id])
-    selected = (await state.get_data()).get("price_selected_ids", [])
-    await callback.message.edit_text(
-        f"🧺 <b>Подборка для прайса</b>\n\nВыбрано товарных групп: <b>{len(selected)}</b>",
-        reply_markup=price_cart_keyboard(selected),
-    )
-    await callback.answer("Удалено")
-
-
-@router.callback_query(F.data == "price:cart_clear")
-async def clear_price_cart(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.update_data(price_selected_ids=[])
-    await callback.message.edit_text(
-        "🧺 <b>Подборка пока пуста</b>\n\nДобавьте одну группу из карточки товара или все результаты поиска целиком.",
-        reply_markup=price_cart_keyboard([]),
-    )
-    await callback.answer("Подборка очищена")
-
-
-@router.callback_query(F.data.startswith("price:export:"))
-async def export_selected_prices(callback: CallbackQuery, state: FSMContext) -> None:
-    try:
-        discount = int(callback.data.rsplit(":", 1)[1])
-    except ValueError:
-        await callback.answer("Некорректная скидка.", show_alert=True)
-        return
-    selected = (await state.get_data()).get("price_selected_ids", [])
-    if not selected:
-        await callback.answer("Сначала добавьте товары в подборку.", show_alert=True)
-        return
-    await callback.answer("Формирую прайс…")
-    try:
-        with tempfile.TemporaryDirectory() as temp_name:
-            suffix = "скидка 10" if discount else "базовые цены"
-            merge_keys, availability = prices_db.selection_availability(selected)
-            source = price_storage_path / f"{PRICE_SOURCE}.xlsx"
-            if not source.exists():
-                raise ValueError("Общий прайс ещё не загружен.")
-            destination = Path(temp_name) / f"общий прайс подборка {suffix}.xlsx"
-            count = await asyncio.to_thread(
-                generate_selected_price, source, destination, merge_keys, availability, discount
-            )
-            await callback.message.answer_document(
-                FSInputFile(destination, filename=destination.name),
-                caption=("📄 <b>Подборка из общего прайса</b>\n\n"
-                         f"Товарных позиций: <b>{count}</b> · "
-                         f"{'скидка 10%' if discount else 'базовые цены'}"),
-            )
-    except Exception:
-        logging.exception("Не удалось сформировать прайс по подборке")
-        await callback.message.answer("⚠️ Не удалось сформировать файл. Попробуйте ещё раз.")
-
-
-@router.callback_query(F.data.startswith("price:v:"))
-async def show_price_variants(callback: CallbackQuery) -> None:
-    try:
-        _, _, raw_id, raw_page = callback.data.split(":", 3)
-        callback_id, page = int(raw_id), int(raw_page)
-    except ValueError:
-        await callback.answer("Некорректный запрос.", show_alert=True)
-        return
-    result = prices_db.group_variants(callback_id)
-    if not result:
-        await callback.answer("Прайс обновился. Выполните поиск ещё раз.", show_alert=True)
-        return
-    summary, variants = result
-    await callback.message.edit_text(
-        format_price_variants(summary, variants, page),
-        reply_markup=price_variants_keyboard(callback_id, page, len(variants)),
-    )
-    await callback.answer()
-
-
 def products_keyboard(
     admin: bool = False, public_only: bool = False, include_navigation: bool = True,
     actor_id: int | None = None, actor_username: str | None = None,
@@ -4823,8 +2502,6 @@ def products_keyboard(
             admin_buttons.append(InlineKeyboardButton(text="📈 Премиальный отчёт", callback_data="bonus:menu"))
         if actor_id is None or is_admin(actor_id):
             admin_buttons.append(InlineKeyboardButton(text="🎯 Цели продаж", callback_data="adm:sales_goals"))
-            admin_buttons.append(InlineKeyboardButton(text="📦 Группировка остатков", callback_data="adm:inventory_grouping"))
-            admin_buttons.append(InlineKeyboardButton(text="🪦 Кладбище Ural Vape", callback_data="adm:memory"))
         rows.extend(button_grid(admin_buttons))
         if actor_id is None or is_admin(actor_id):
             rows.append([InlineKeyboardButton(text="💾 Скачать резервную копию", callback_data="adm:backup")])
@@ -5377,6 +3054,28 @@ async def save_new_region(callback: CallbackQuery, state: FSMContext) -> None:
     )
 
 
+def archived_data_path(setting: str, filename: str) -> Path:
+    """Locate preserved data without importing or initializing retired features."""
+    configured = os.getenv(setting, "").strip()
+    if not configured:
+        return materials_db.path.parent / filename
+    path = Path(configured)
+    return path if path.is_absolute() else BASE_DIR / path
+
+
+def backup_existing_sqlite(source: Path, destination: Path) -> None:
+    if source.is_file():
+        original = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            target = sqlite3.connect(destination)
+            try:
+                original.backup(target)
+            finally:
+                target.close()
+        finally:
+            original.close()
+
+
 def build_backup_archive(archive_path: Path) -> None:
     with tempfile.TemporaryDirectory() as temp_name:
         temp_dir = Path(temp_name)
@@ -5388,18 +3087,14 @@ def build_backup_archive(archive_path: Path) -> None:
         prices_copy = temp_dir / "prices.sqlite3"
         if prices_database is not None:
             prices_database.backup_to(prices_copy)
-        crm_database_instance = globals().get("crm_database")
         crm_copy = temp_dir / "crm.sqlite3"
-        if crm_database_instance is not None:
-            crm_database_instance.backup_to(crm_copy)
+        backup_existing_sqlite(archived_data_path("CRM_DB", "crm.sqlite3"), crm_copy)
         activity_database_instance = globals().get("activity_database")
         activity_copy = temp_dir / "customer_activity.sqlite3"
         if activity_database_instance is not None:
             activity_database_instance.backup_to(activity_copy)
-        contracts_database_instance = globals().get("contracts_database")
         contracts_copy = temp_dir / "contracts.sqlite3"
-        if contracts_database_instance is not None:
-            contracts_database_instance.backup_to(contracts_copy)
+        backup_existing_sqlite(archived_data_path("CONTRACTS_DB", "contracts.sqlite3"), contracts_copy)
         metadata = temp_dir / "README.txt"
         metadata.write_text(
             "Резервная копия Ural Vape Regions Bot\n"
@@ -5426,8 +3121,8 @@ def build_backup_archive(archive_path: Path) -> None:
                 archive.write(activity_copy, activity_copy.name)
             if contracts_copy.exists():
                 archive.write(contracts_copy, contracts_copy.name)
-            contract_files = globals().get("contracts_storage_path")
-            if contract_files and contract_files.exists():
+            contract_files = archived_data_path("CONTRACTS_STORAGE", "contracts")
+            if contract_files.exists():
                 for source in contract_files.glob("*.docx"):
                     archive.write(source, f"contracts/{source.name}")
             storage = globals().get("price_storage_path")
@@ -6593,19 +4288,10 @@ async def apply_price(callback: CallbackQuery, state: FSMContext, bot: Bot) -> N
     finally:
         price_updates_in_progress.discard(warehouse)
     await state.clear()
-    try:
-        wait_matches = await notify_waitlist_matches(bot, {warehouse: report}) if report else 0
-    except Exception:
-        logging.exception("Не удалось проверить лист ожидания после обновления прайса")
-        wait_matches = 0
     if report:
-        wait_note = (
-            f"\n\n🔔 Уведомлений по листу ожидания: <b>{wait_matches}</b>"
-            if wait_matches else ""
-        )
         await edit_or_answer(
             callback.message,
-            "✅ <b>Прайс обновлён</b>\n\n" + format_price_report(report) + wait_note,
+            "✅ <b>Прайс обновлён</b>\n\n" + format_price_report(report),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="📥 Скачать подробный Excel", callback_data=f"reports:file:{warehouse}")],
                 [
@@ -6658,287 +4344,6 @@ async def admin_menu(callback: CallbackQuery, state: FSMContext) -> None:
         ),
     )
     await callback.answer()
-
-
-def memory_admin_keyboard(entries: list[MemoryEntry]) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(text=f"🥀 {entry.name}", callback_data=f"adm:memory:e:{entry.id}")]
-        for entry in entries
-    ]
-    rows.extend([
-        [
-            InlineKeyboardButton(text="➕ Добавить", callback_data="adm:memory:add"),
-            InlineKeyboardButton(text="👁 Посмотреть", callback_data="adm:memory:preview"),
-        ],
-        compact_nav("main:admin"),
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def memory_entry_keyboard(entry_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="✏️ Имя", callback_data=f"adm:memory:name:{entry_id}"),
-            InlineKeyboardButton(text="📅 Даты", callback_data=f"adm:memory:dates:{entry_id}"),
-        ],
-        [InlineKeyboardButton(text="📝 Эпитафия", callback_data=f"adm:memory:text:{entry_id}")],
-        [InlineKeyboardButton(text="🎲 Другая эпитафия", callback_data=f"adm:memory:reroll:{entry_id}")],
-        [InlineKeyboardButton(text="🗑 Удалить", callback_data=f"adm:memory:delete:{entry_id}", style="danger")],
-        [InlineKeyboardButton(text="⬅️", callback_data="adm:memory")],
-    ])
-
-
-def memory_entry_admin_text(entry: MemoryEntry) -> str:
-    return (
-        "🥀 <b>Запись в книге памяти</b>\n\n"
-        f"<b>{html.escape(entry.name)}</b>\n"
-        f"{html.escape(entry.start_date)} — {html.escape(entry.end_date)}\n\n"
-        f"<i>«{html.escape(entry.epitaph)}»</i>"
-    )
-
-
-async def show_memory_admin(callback: CallbackQuery) -> None:
-    entries = materials_db.list_memory_entries()
-    await callback.message.edit_text(
-        "🪦 <b>Кладбище Ural Vape</b>\n\n"
-        f"Записей: <b>{len(entries)}</b>\n"
-        "Здесь можно пополнять летопись и редактировать эпитафии.",
-        reply_markup=memory_admin_keyboard(entries),
-    )
-
-
-async def show_memory_entry(callback: CallbackQuery, entry_id: int) -> bool:
-    entry = materials_db.get_memory_entry(entry_id)
-    if not entry:
-        await callback.answer("Запись уже удалена.", show_alert=True)
-        return False
-    await callback.message.edit_text(
-        memory_entry_admin_text(entry), reply_markup=memory_entry_keyboard(entry.id)
-    )
-    return True
-
-
-def memory_callback_id(callback: CallbackQuery) -> int | None:
-    try:
-        return int((callback.data or "").rsplit(":", 1)[1])
-    except (ValueError, IndexError):
-        return None
-
-
-@router.callback_query(F.data == "adm:memory")
-async def memory_admin(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_admin(callback):
-        return
-    await state.clear()
-    await show_memory_admin(callback)
-    await callback.answer()
-
-
-@router.callback_query(F.data == "adm:memory:preview")
-async def memory_preview(callback: CallbackQuery) -> None:
-    if not await require_admin(callback):
-        return
-    await callback.message.edit_text(
-        format_memory_text(materials_db.list_memory_entries()),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="⬅️", callback_data="adm:memory")]
-        ]),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data == "adm:memory:add")
-async def memory_add(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_admin(callback):
-        return
-    await state.set_state(AdminState.memory_name)
-    await callback.message.edit_text(
-        "🥀 <b>Новая запись</b>\n\nВведите имя сотрудника одним сообщением.\n\n"
-        "Для отмены используйте /cancel."
-    )
-    await callback.answer()
-
-
-@router.message(AdminState.memory_name)
-async def memory_add_name(message: Message, state: FSMContext) -> None:
-    if not is_admin(message.from_user.id):
-        return
-    name = (message.text or "").strip()
-    if not name:
-        await message.answer("Введите имя обычным текстовым сообщением.")
-        return
-    await state.update_data(memory_name=name)
-    await state.set_state(AdminState.memory_start_date)
-    await message.answer(
-        "📅 Когда сотрудник начал работать?\n\nВведите дату в формате <code>ДД.ММ.ГГГГ</code>."
-    )
-
-
-@router.message(AdminState.memory_start_date)
-async def memory_add_start_date(message: Message, state: FSMContext) -> None:
-    if not is_admin(message.from_user.id):
-        return
-    value = normalize_memory_date(message.text or "")
-    if not value:
-        await message.answer("Не понял дату. Используйте формат <code>ДД.ММ.ГГГГ</code>.")
-        return
-    await state.update_data(memory_start_date=value)
-    await state.set_state(AdminState.memory_end_date)
-    await message.answer(
-        "🪦 Когда завершилась его славная корпоративная история?\n\n"
-        "Введите дату в формате <code>ДД.ММ.ГГГГ</code>."
-    )
-
-
-@router.message(AdminState.memory_end_date)
-async def memory_add_end_date(message: Message, state: FSMContext) -> None:
-    if not is_admin(message.from_user.id):
-        return
-    end_date = normalize_memory_date(message.text or "")
-    if not end_date:
-        await message.answer("Не понял дату. Используйте формат <code>ДД.ММ.ГГГГ</code>.")
-        return
-    data = await state.get_data()
-    entry = materials_db.add_memory_entry(
-        data["memory_name"], data["memory_start_date"], end_date,
-        secrets.choice(MEMORY_EPITAPHS),
-    )
-    await state.clear()
-    await message.answer(
-        "✅ Запись добавлена в корпоративную вечность.\n\n" + memory_entry_admin_text(entry),
-        reply_markup=memory_entry_keyboard(entry.id),
-    )
-
-
-@router.callback_query(F.data.startswith("adm:memory:e:"))
-async def memory_open_entry(callback: CallbackQuery) -> None:
-    if not await require_admin(callback):
-        return
-    entry_id = memory_callback_id(callback)
-    if entry_id is not None:
-        await show_memory_entry(callback, entry_id)
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("adm:memory:name:"))
-async def memory_edit_name_start(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_admin(callback):
-        return
-    entry_id = memory_callback_id(callback)
-    if not entry_id or not materials_db.get_memory_entry(entry_id):
-        await callback.answer("Запись не найдена.", show_alert=True)
-        return
-    await state.set_state(AdminState.memory_edit_name)
-    await state.update_data(memory_entry_id=entry_id)
-    await callback.message.edit_text("✏️ Введите новое имя одним сообщением.")
-    await callback.answer()
-
-
-@router.message(AdminState.memory_edit_name)
-async def memory_edit_name_finish(message: Message, state: FSMContext) -> None:
-    if not is_admin(message.from_user.id):
-        return
-    name = (message.text or "").strip()
-    if not name:
-        await message.answer("Имя не может быть пустым.")
-        return
-    data = await state.get_data()
-    entry = materials_db.update_memory_entry(data["memory_entry_id"], name=name)
-    await state.clear()
-    await message.answer(memory_entry_admin_text(entry), reply_markup=memory_entry_keyboard(entry.id))
-
-
-@router.callback_query(F.data.startswith("adm:memory:dates:"))
-async def memory_edit_dates_start(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_admin(callback):
-        return
-    entry_id = memory_callback_id(callback)
-    if not entry_id or not materials_db.get_memory_entry(entry_id):
-        await callback.answer("Запись не найдена.", show_alert=True)
-        return
-    await state.set_state(AdminState.memory_edit_dates)
-    await state.update_data(memory_entry_id=entry_id)
-    await callback.message.edit_text(
-        "📅 Введите обе даты через пробел:\n\n<code>12.03.2024 07.10.2026</code>"
-    )
-    await callback.answer()
-
-
-@router.message(AdminState.memory_edit_dates)
-async def memory_edit_dates_finish(message: Message, state: FSMContext) -> None:
-    if not is_admin(message.from_user.id):
-        return
-    values = re.findall(r"\d{2}\.\d{2}\.\d{4}", message.text or "")
-    dates = [normalize_memory_date(value) for value in values]
-    if len(dates) != 2 or not all(dates):
-        await message.answer(
-            "Не понял даты. Отправьте их так: <code>12.03.2024 07.10.2026</code>."
-        )
-        return
-    data = await state.get_data()
-    entry = materials_db.update_memory_entry(
-        data["memory_entry_id"], start_date=dates[0], end_date=dates[1]
-    )
-    await state.clear()
-    await message.answer(memory_entry_admin_text(entry), reply_markup=memory_entry_keyboard(entry.id))
-
-
-@router.callback_query(F.data.startswith("adm:memory:text:"))
-async def memory_edit_text_start(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_admin(callback):
-        return
-    entry_id = memory_callback_id(callback)
-    if not entry_id or not materials_db.get_memory_entry(entry_id):
-        await callback.answer("Запись не найдена.", show_alert=True)
-        return
-    await state.set_state(AdminState.memory_edit_epitaph)
-    await state.update_data(memory_entry_id=entry_id)
-    await callback.message.edit_text("📝 Введите новую эпитафию без кавычек.")
-    await callback.answer()
-
-
-@router.message(AdminState.memory_edit_epitaph)
-async def memory_edit_text_finish(message: Message, state: FSMContext) -> None:
-    if not is_admin(message.from_user.id):
-        return
-    epitaph = (message.text or "").strip()
-    if not epitaph:
-        await message.answer("Эпитафия не может быть пустой.")
-        return
-    data = await state.get_data()
-    entry = materials_db.update_memory_entry(data["memory_entry_id"], epitaph=epitaph)
-    await state.clear()
-    await message.answer(memory_entry_admin_text(entry), reply_markup=memory_entry_keyboard(entry.id))
-
-
-@router.callback_query(F.data.startswith("adm:memory:reroll:"))
-async def memory_reroll(callback: CallbackQuery) -> None:
-    if not await require_admin(callback):
-        return
-    entry_id = memory_callback_id(callback)
-    entry = materials_db.get_memory_entry(entry_id) if entry_id else None
-    if not entry:
-        await callback.answer("Запись не найдена.", show_alert=True)
-        return
-    alternatives = [text for text in MEMORY_EPITAPHS if text != entry.epitaph]
-    entry = materials_db.update_memory_entry(entry.id, epitaph=secrets.choice(alternatives))
-    await callback.message.edit_text(
-        memory_entry_admin_text(entry), reply_markup=memory_entry_keyboard(entry.id)
-    )
-    await callback.answer("Эпитафия заменена")
-
-
-@router.callback_query(F.data.startswith("adm:memory:delete:"))
-async def memory_delete(callback: CallbackQuery) -> None:
-    if not await require_admin(callback):
-        return
-    entry_id = memory_callback_id(callback)
-    if not entry_id or not materials_db.get_memory_entry(entry_id):
-        await callback.answer("Запись не найдена.", show_alert=True)
-        return
-    materials_db.delete_memory_entry(entry_id)
-    await show_memory_admin(callback)
-    await callback.answer("Запись удалена")
 
 
 def build_leads_excel(destination: Path) -> int:
@@ -7231,65 +4636,6 @@ async def manage_access_user(callback: CallbackQuery, state: FSMContext) -> None
         ]),
     )
     await callback.answer()
-
-
-def inventory_grouping_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⬇️ Скачать таблицу правил", callback_data="adm:inventory_grouping_export")],
-        [InlineKeyboardButton(text="⬆️ Загрузить таблицу правил", callback_data="adm:inventory_grouping_upload")],
-        compact_nav("main:admin"),
-    ])
-
-
-@router.callback_query(F.data == "adm:inventory_grouping")
-async def inventory_grouping_menu(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_admin(callback): return
-    await state.clear(); rules = load_grouping(inline_inventory_grouping_path)
-    await edit_or_answer(callback.message,
-        "📦 <b>Группировка inline-остатков</b>\n\n"
-        f"Активных правил: <b>{len(rules)}</b>. Скачайте таблицу, объедините технические группы "
-        "в коммерческие карточки и загрузите файл обратно.", inventory_grouping_keyboard())
-    await callback.answer()
-
-
-@router.callback_query(F.data == "adm:inventory_grouping_export")
-async def inventory_grouping_export(callback: CallbackQuery) -> None:
-    if not await require_admin(callback): return
-    await callback.answer("Готовлю таблицу…")
-    with tempfile.TemporaryDirectory() as temporary:
-        path = Path(temporary) / "Группировка inline-остатков.xlsx"
-        try:
-            reference = await ensure_inline_inventory_reference(prices_db.item_summaries())
-        except Exception as error:
-            await callback.message.answer("❌ Не удалось получить полную номенклатуру:\n\n" + html.escape(str(error)))
-            return
-        complete_catalog = list(reference.items_by_assortment.values())
-        count = await asyncio.to_thread(export_grouping, path, complete_catalog, load_grouping(inline_inventory_grouping_path))
-        await callback.message.answer_document(FSInputFile(path, filename=path.name), caption=f"📦 Товарных групп: <b>{count}</b>. Заполняйте только группы, которые нужно объединить.")
-
-
-@router.callback_query(F.data == "adm:inventory_grouping_upload")
-async def inventory_grouping_upload_start(callback: CallbackQuery, state: FSMContext) -> None:
-    if not await require_admin(callback): return
-    await state.set_state(AdminState.inventory_grouping_upload)
-    await edit_or_answer(callback.message, "⬆️ <b>Загрузка правил</b>\n\nПришлите заполненный Excel-файл.",
-        InlineKeyboardMarkup(inline_keyboard=[compact_nav("adm:inventory_grouping")]))
-    await callback.answer()
-
-
-@router.message(AdminState.inventory_grouping_upload)
-async def inventory_grouping_upload_receive(message: Message, state: FSMContext, bot: Bot) -> None:
-    if not is_admin(message.from_user.id) or message.chat.type != "private": return
-    if not message.document or not (message.document.file_name or "").lower().endswith(".xlsx"):
-        await message.answer("Пришлите таблицу в формате <code>.xlsx</code>."); return
-    with tempfile.TemporaryDirectory() as temporary:
-        source = Path(temporary) / "grouping.xlsx"
-        await bot.download(message.document.file_id, destination=source)
-        try: count = await asyncio.to_thread(save_grouping, source, inline_inventory_grouping_path)
-        except Exception as error:
-            await message.answer("❌ Таблица не прошла проверку:\n\n" + html.escape(str(error))); return
-    await state.clear()
-    await message.answer(f"✅ <b>Правила сохранены</b>\n\nОбъединено технических групп: <b>{count}</b>.", reply_markup=inventory_grouping_keyboard())
 
 
 @router.callback_query(F.data.startswith("adm:access_channel:"))
@@ -8229,7 +5575,7 @@ async def customer_activity_monitor(bot: Bot) -> None:
                     sync_shipments, activity_database, client, now.replace(tzinfo=None)
                 )
                 activity_database.set_meta(sync_key, now.date().isoformat())
-                logging.info("Ежедневно обновлена история inline-карточек: %s отгрузок", changed)
+                logging.info("Ежедневно обновлена история клиентской активности: %s отгрузок", changed)
             if not report and build_time_reached:
                 logging.info("Начинаю еженедельную синхронизацию отгрузок с 01.04.2026")
                 report = await asyncio.to_thread(
@@ -8267,9 +5613,8 @@ async def customer_activity_monitor(bot: Bot) -> None:
 
 
 async def main() -> None:
-    global catalog, materials_db, prices_db, crm_database, activity_database, contracts_database, admin_ids
-    global crm_beta_ids, inline_moysklad_client
-    global active_excel_path, managed_excel_path, price_storage_path, bonus_storage_path, activity_storage_path, contracts_storage_path
+    global catalog, materials_db, prices_db, activity_database, admin_ids
+    global active_excel_path, managed_excel_path, price_storage_path, bonus_storage_path, activity_storage_path
     load_dotenv(BASE_DIR / ".env")
     token = os.getenv("BOT_TOKEN", "").strip()
     if not token:
@@ -8282,8 +5627,6 @@ async def main() -> None:
     bonus_storage_path = Path(os.getenv("MOYSKLAD_BONUS_STORAGE", "data/moysklad_bonus"))
     activity_database_path = Path(os.getenv("CUSTOMER_ACTIVITY_DB", "data/customer_activity.sqlite3"))
     activity_storage_path = Path(os.getenv("CUSTOMER_ACTIVITY_STORAGE", "data/customer_activity_reports"))
-    contracts_database_path = Path(os.getenv("CONTRACTS_DB", "data/contracts.sqlite3"))
-    contracts_storage_path = Path(os.getenv("CONTRACTS_STORAGE", "data/contracts"))
     if not excel_path.is_absolute(): excel_path = BASE_DIR / excel_path
     if not managed_excel_path.is_absolute(): managed_excel_path = BASE_DIR / managed_excel_path
     if not db_path.is_absolute(): db_path = BASE_DIR / db_path
@@ -8292,25 +5635,13 @@ async def main() -> None:
     if not bonus_storage_path.is_absolute(): bonus_storage_path = BASE_DIR / bonus_storage_path
     if not activity_database_path.is_absolute(): activity_database_path = BASE_DIR / activity_database_path
     if not activity_storage_path.is_absolute(): activity_storage_path = BASE_DIR / activity_storage_path
-    if not contracts_database_path.is_absolute(): contracts_database_path = BASE_DIR / contracts_database_path
-    if not contracts_storage_path.is_absolute(): contracts_storage_path = BASE_DIR / contracts_storage_path
     bonus_storage_path.mkdir(parents=True, exist_ok=True)
     activity_storage_path.mkdir(parents=True, exist_ok=True)
-    contracts_storage_path.mkdir(parents=True, exist_ok=True)
-    missing_contract_templates = [path for path in contract_template_paths.values() if not path.is_file()]
-    if missing_contract_templates:
-        raise RuntimeError(f"Не найдены шаблоны договоров: {missing_contract_templates}")
     admin_ids = {int(value.strip()) for value in os.getenv("ADMIN_IDS", "5533726476").split(",") if value.strip()}
-    crm_beta_ids = {
-        int(value.strip())
-        for value in os.getenv("CRM_BETA_IDS", "5533726476").split(",")
-        if value.strip()
-    }
     active_excel_path = managed_excel_path if managed_excel_path.exists() else excel_path
     catalog = Catalog(active_excel_path)
     materials_db = MaterialsDB(db_path)
     activity_database = ActivityDatabase(activity_database_path)
-    contracts_database = ContractsDB(contracts_database_path)
     if materials_db.get_setting(PRICE_MESSAGE_SETTING) == LEGACY_DEFAULT_PRICE_COMMAND_MESSAGE:
         materials_db.set_setting(PRICE_MESSAGE_SETTING, DEFAULT_PRICE_COMMAND_MESSAGE)
     for registered_chat in materials_db.list_client_chats():
@@ -8320,46 +5651,10 @@ async def main() -> None:
                 registered_chat.chat_id, cleaned_title, registered_chat.chat_type, registered_chat.is_active
             )
     prices_db = PricesDB(prices_db_path)
-    moysklad_token = os.getenv("MOYSKLAD_TOKEN", "").strip()
-    inline_moysklad_client = MoySkladClient(moysklad_token, timeout=12) if moysklad_token else None
-    if inline_moysklad_client and (
-        not inline_order_background_path.is_file() or not inline_order_logo_path.is_file()
-    ):
-        logging.warning("Inline-карточки заказов отключены: не найдены фирменные изображения в assets")
-        inline_moysklad_client = None
-    crm_database_path = Path(os.getenv("CRM_DB", "data/crm.sqlite3"))
-    if not crm_database_path.is_absolute():
-        crm_database_path = BASE_DIR / crm_database_path
-    crm_database = CRMDatabase(crm_database_path)
-    credentials_setting = os.getenv("GOOGLE_CREDENTIALS", "").strip()
-    credentials_path = Path(credentials_setting) if credentials_setting else BASE_DIR / "secrets/google-service-account.json"
-    if not credentials_path.is_absolute():
-        credentials_path = BASE_DIR / credentials_path
-    if not credentials_path.exists() and not credentials_setting:
-        candidates = list((BASE_DIR / "secrets").glob("*.json"))
-        if len(candidates) == 1:
-            credentials_path = candidates[0]
-    crm_service = None
-    if credentials_path.exists():
-        try:
-            crm_service = await asyncio.to_thread(
-                GoogleCRM,
-                credentials_path,
-                os.getenv("GOOGLE_SPREADSHEET_ID", "1G3OVKOVvueHapaQVMcAdijZRuoGRZ4gV1G2shnmpdkQ"),
-                os.getenv("GOOGLE_SHEET_NAME", "Активные клиенты"),
-            )
-            logging.info("Google CRM подключена: лист %s", crm_service.sheet_name)
-        except Exception:
-            logging.exception("Не удалось подключить Google CRM")
-    else:
-        logging.warning("Google CRM отключена: не найден JSON-ключ %s", credentials_path)
-    configure_crm(crm_service, crm_database, crm_beta_ids)
     bot = Bot(token=token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dispatcher = Dispatcher()
-    dispatcher.update.outer_middleware(progress_widgets)
     router.message.outer_middleware(AccessMiddleware())
     router.callback_query.outer_middleware(AccessMiddleware())
-    dispatcher.include_router(crm_router)
     dispatcher.include_router(router)
     retry_delay = 2
     while True:
@@ -8379,7 +5674,7 @@ async def main() -> None:
     activity_task = asyncio.create_task(customer_activity_monitor(bot))
     try:
         await dispatcher.start_polling(
-            bot, allowed_updates=sorted(set(dispatcher.resolve_used_update_types()) | {"widget_query"})
+            bot, allowed_updates=dispatcher.resolve_used_update_types()
         )
     finally:
         monitor_task.cancel()

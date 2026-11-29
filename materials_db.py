@@ -1,6 +1,5 @@
 import sqlite3
 import re
-import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,18 +59,6 @@ class ClientChat:
     added_by_username: str | None = None
 
 
-@dataclass(frozen=True)
-class WaitEntry:
-    id: int
-    chat_id: int
-    client_title: str
-    manager_id: int
-    manager_name: str
-    query: str
-    status: str
-    source_message_id: int | None
-    comment: str
-    last_match: dict | None
 
 
 @dataclass(frozen=True)
@@ -107,14 +94,6 @@ class TelegramUser:
     activated_at: str
 
 
-@dataclass(frozen=True)
-class MemoryEntry:
-    id: int
-    name: str
-    start_date: str
-    end_date: str
-    epitaph: str
-    created_at: str
 
 
 class MaterialsDB:
@@ -575,29 +554,7 @@ class MaterialsDB:
                 ),
             )
 
-    def inline_order_card_file(self, order_id: str, fingerprint: str) -> str | None:
-        with self._connect() as connection:
-            row = connection.execute(
-                """SELECT telegram_file_id FROM inline_order_cards
-                   WHERE order_id = ? AND fingerprint = ?""",
-                (order_id, fingerprint),
-            ).fetchone()
-        return str(row["telegram_file_id"]) if row else None
 
-    def save_inline_order_card_file(
-        self, order_id: str, fingerprint: str, telegram_file_id: str
-    ) -> None:
-        with self._connect() as connection:
-            connection.execute(
-                """INSERT INTO inline_order_cards(
-                       order_id, fingerprint, telegram_file_id, updated_at
-                   ) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-                   ON CONFLICT(order_id) DO UPDATE SET
-                       fingerprint=excluded.fingerprint,
-                       telegram_file_id=excluded.telegram_file_id,
-                       updated_at=CURRENT_TIMESTAMP""",
-                (order_id, fingerprint, telegram_file_id),
-            )
 
     def set_access_sales_channel(
         self, access_id: int, name: str | None, href: str | None
@@ -742,155 +699,14 @@ class MaterialsDB:
             tags, row["added_by_id"], row["added_by_username"],
         )
 
-    def add_wait_entry(
-        self, chat_id: int, client_title: str, manager_id: int, manager_name: str, query: str,
-        source_message_id: int | None = None, comment: str = "",
-    ) -> WaitEntry:
-        query = query.strip()
-        if len(query) < 2:
-            raise ValueError("Название товара слишком короткое.")
-        with self._connect() as connection:
-            active_rows = connection.execute(
-                """SELECT id, query, client_title FROM wait_entries
-                   WHERE chat_id = ? AND manager_id = ? AND status = 'active'""",
-                (chat_id, manager_id),
-            ).fetchall()
-            normalized_query = " ".join(query.casefold().replace("ё", "е").split())
-            normalized_client = " ".join(client_title.casefold().replace("ё", "е").split())
-            existing = next(
-                (
-                    row for row in active_rows
-                    if " ".join(row["query"].casefold().replace("ё", "е").split()) == normalized_query
-                    and (
-                        chat_id != 0
-                        or " ".join(row["client_title"].casefold().replace("ё", "е").split())
-                        == normalized_client
-                    )
-                ),
-                None,
-            )
-            if existing:
-                wait_id = existing["id"]
-                connection.execute(
-                    """UPDATE wait_entries SET client_title = ?, manager_name = ?,
-                           source_message_id = COALESCE(?, source_message_id),
-                           comment = CASE WHEN ? <> '' THEN ? ELSE comment END
-                       WHERE id = ?""",
-                    (
-                        client_title.strip() or str(chat_id), manager_name, source_message_id,
-                        comment.strip(), comment.strip(), wait_id,
-                    ),
-                )
-            else:
-                cursor = connection.execute(
-                    """INSERT INTO wait_entries(
-                           chat_id, client_title, manager_id, manager_name, query, source_message_id, comment
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        chat_id, client_title.strip() or str(chat_id), manager_id, manager_name,
-                        query, source_message_id, comment.strip(),
-                    ),
-                )
-                wait_id = cursor.lastrowid
-            connection.commit()
-        return self.get_wait_entry(wait_id)
 
-    def get_wait_entry(self, wait_id: int) -> WaitEntry | None:
-        with self._connect() as connection:
-            row = connection.execute(
-                """SELECT id, chat_id, client_title, manager_id, manager_name, query, status,
-                          source_message_id, comment, last_match_json
-                   FROM wait_entries WHERE id = ?""",
-                (wait_id,),
-            ).fetchone()
-        return self._wait_entry(row) if row else None
 
-    def list_wait_entries(self, manager_id: int | None = None, active_only: bool = True) -> list[WaitEntry]:
-        conditions, values = [], []
-        if manager_id is not None:
-            conditions.append("manager_id = ?")
-            values.append(manager_id)
-        if active_only:
-            conditions.append("status = 'active'")
-        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-        with self._connect() as connection:
-            rows = connection.execute(
-                f"""SELECT id, chat_id, client_title, manager_id, manager_name, query, status,
-                           source_message_id, comment, last_match_json
-                    FROM wait_entries {where} ORDER BY created_at DESC, id DESC""",
-                values,
-            ).fetchall()
-        return [self._wait_entry(row) for row in rows]
 
-    def update_wait_entry(
-        self, wait_id: int, manager_id: int, *, query: str | None = None, comment: str | None = None
-    ) -> WaitEntry | None:
-        fields, values = [], []
-        query_changed = query is not None
-        if query is not None:
-            query = query.strip()
-            if len(query) < 2:
-                raise ValueError("Название товара слишком короткое.")
-            fields.append("query = ?")
-            values.append(query)
-            fields.append("last_match_json = NULL")
-        if comment is not None:
-            fields.append("comment = ?")
-            values.append(comment.strip())
-        if not fields:
-            return self.get_wait_entry(wait_id)
-        values.extend([wait_id, manager_id])
-        with self._connect() as connection:
-            connection.execute(
-                f"UPDATE wait_entries SET {', '.join(fields)} WHERE id = ? AND manager_id = ? AND status = 'active'",
-                values,
-            )
-            if query_changed:
-                connection.execute("DELETE FROM wait_notifications WHERE wait_id = ?", (wait_id,))
-        return self.get_wait_entry(wait_id)
 
-    def set_wait_last_match(self, wait_id: int, payload: dict) -> None:
-        with self._connect() as connection:
-            connection.execute(
-                "UPDATE wait_entries SET last_match_json = ? WHERE id = ?",
-                (json.dumps(payload, ensure_ascii=False), wait_id),
-            )
 
-    def close_wait_entry(self, wait_id: int, manager_id: int | None = None) -> bool:
-        condition = "id = ?" if manager_id is None else "id = ? AND manager_id = ?"
-        values = (wait_id,) if manager_id is None else (wait_id, manager_id)
-        with self._connect() as connection:
-            cursor = connection.execute(
-                f"UPDATE wait_entries SET status = 'closed', closed_at = CURRENT_TIMESTAMP WHERE {condition}",
-                values,
-            )
-        return cursor.rowcount > 0
 
-    def wait_match_seen(self, wait_id: int, item_signature: str) -> bool:
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT 1 FROM wait_notifications WHERE wait_id = ? AND item_signature = ?",
-                (wait_id, item_signature),
-            ).fetchone()
-        return bool(row)
 
-    def record_wait_match(self, wait_id: int, item_signature: str) -> None:
-        with self._connect() as connection:
-            connection.execute(
-                """INSERT OR IGNORE INTO wait_notifications(wait_id, item_signature)
-                   VALUES (?, ?)""",
-                (wait_id, item_signature),
-            )
 
-    def reject_wait_match(self, wait_id: int, item_signature: str, manager_id: int) -> bool:
-        with self._connect() as connection:
-            cursor = connection.execute(
-                """UPDATE wait_notifications SET decision = 'rejected'
-                   WHERE wait_id = ? AND item_signature = ?
-                     AND EXISTS(SELECT 1 FROM wait_entries WHERE id = ? AND manager_id = ?)""",
-                (wait_id, item_signature, wait_id, manager_id),
-            )
-        return cursor.rowcount > 0
 
     def set_setting(self, key: str, value: str) -> None:
         with self._connect() as connection:
@@ -1087,13 +903,6 @@ class MaterialsDB:
             row["sales_channel_name"], row["sales_channel_href"],
         )
 
-    @staticmethod
-    def _wait_entry(row: sqlite3.Row) -> WaitEntry:
-        return WaitEntry(
-            row["id"], row["chat_id"], row["client_title"], row["manager_id"],
-            row["manager_name"], row["query"], row["status"], row["source_message_id"],
-            row["comment"], json.loads(row["last_match_json"]) if row["last_match_json"] else None,
-        )
 
     def backup_to(self, destination: Path) -> None:
         """Create a consistent SQLite backup, including pending WAL changes."""
@@ -1276,60 +1085,11 @@ class MaterialsDB:
             else:
                 connection.execute("DELETE FROM materials WHERE id = ?", (material_id,))
 
-    def add_memory_entry(
-        self, name: str, start_date: str, end_date: str, epitaph: str
-    ) -> MemoryEntry:
-        with self._connect() as connection:
-            cursor = connection.execute(
-                """INSERT INTO memory_entries(name, start_date, end_date, epitaph)
-                   VALUES (?, ?, ?, ?)""",
-                (name.strip(), start_date.strip(), end_date.strip(), epitaph.strip()),
-            )
-            entry_id = cursor.lastrowid
-        return self.get_memory_entry(entry_id)
 
-    def get_memory_entry(self, entry_id: int) -> MemoryEntry | None:
-        with self._connect() as connection:
-            row = connection.execute(
-                """SELECT id, name, start_date, end_date, epitaph, created_at
-                   FROM memory_entries WHERE id = ?""",
-                (entry_id,),
-            ).fetchone()
-        return self._memory_entry(row) if row else None
 
-    def list_memory_entries(self) -> list[MemoryEntry]:
-        with self._connect() as connection:
-            rows = connection.execute(
-                """SELECT id, name, start_date, end_date, epitaph, created_at
-                   FROM memory_entries ORDER BY id DESC"""
-            ).fetchall()
-        return [self._memory_entry(row) for row in rows]
 
-    def update_memory_entry(self, entry_id: int, **changes: str) -> MemoryEntry | None:
-        allowed = {"name", "start_date", "end_date", "epitaph"}
-        values = {
-            key: value.strip() for key, value in changes.items()
-            if key in allowed and value is not None
-        }
-        if values:
-            assignments = ", ".join(f"{key} = ?" for key in values)
-            with self._connect() as connection:
-                connection.execute(
-                    f"UPDATE memory_entries SET {assignments} WHERE id = ?",
-                    (*values.values(), entry_id),
-                )
-        return self.get_memory_entry(entry_id)
 
-    def delete_memory_entry(self, entry_id: int) -> None:
-        with self._connect() as connection:
-            connection.execute("DELETE FROM memory_entries WHERE id = ?", (entry_id,))
 
-    @staticmethod
-    def _memory_entry(row: sqlite3.Row) -> MemoryEntry:
-        return MemoryEntry(
-            row["id"], row["name"], row["start_date"], row["end_date"],
-            row["epitaph"], row["created_at"],
-        )
 
     @staticmethod
     def _material(row: sqlite3.Row) -> Material:

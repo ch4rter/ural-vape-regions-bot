@@ -49,8 +49,7 @@ run_as_app "$APP_DIR/.venv/bin/python" -m pip install -r "$APP_DIR/requirements.
 run_as_app "$APP_DIR/.venv/bin/python" -m py_compile \
     "$APP_DIR/bot.py" \
     "$APP_DIR/moysklad_bonus.py" \
-    "$APP_DIR/bonus_report_v2.py" \
-    "$APP_DIR/inventory_inline.py"
+    "$APP_DIR/bonus_report_v2.py"
 run_as_app "$APP_DIR/.venv/bin/python" -m pytest -q "$APP_DIR/tests"
 
 systemctl restart "$SERVICE"
