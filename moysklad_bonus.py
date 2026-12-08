@@ -348,8 +348,14 @@ def _document_positions(document: dict, client: MoySkladClient) -> list[dict]:
         href = positions.get("meta", {}).get("href") if isinstance(positions, dict) else None
     if not href:
         return []
-    payload = client._get_json(str(href), {"limit": 1000})
-    return [row for row in payload.get("rows", []) if isinstance(row, dict)]
+    result = []
+    params = {"limit": 1000}
+    while href:
+        payload = client._get_json(str(href), params)
+        result.extend(row for row in payload.get("rows", []) if isinstance(row, dict))
+        href = payload.get("meta", {}).get("nextHref")
+        params = None
+    return result
 
 
 def prepare_documents(
@@ -358,8 +364,10 @@ def prepare_documents(
     classification: BonusClassification,
     channel: str,
     channel_href: str = "",
+    assortment_paths: dict[str, str] | None = None,
 ) -> tuple[list[BonusDocument], set[str]]:
-    assortment_paths = _assortment_paths(client)
+    if assortment_paths is None:
+        assortment_paths = _assortment_paths(client)
     result: list[BonusDocument] = []
     unknown: set[str] = set()
     report_categories = tuple(

@@ -34,6 +34,7 @@ from aiogram.types import (
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
+    WebAppInfo,
 )
 from dotenv import load_dotenv
 from openpyxl import Workbook, load_workbook
@@ -528,6 +529,11 @@ def main_menu(user_id: int | None) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🗃 База данных", callback_data="main:database"),
     ]
     if internal:
+        salary_url = os.getenv("SALARY_WEB_URL", "").strip()
+        if salary_url and (is_admin(user_id) or materials_db.user_sales_channel(user_id)):
+            buttons.append(InlineKeyboardButton(
+                text="💼 Моя зарплата", web_app=WebAppInfo(url=salary_url)
+            ))
         buttons[1:1] = [
             InlineKeyboardButton(text="📄 Прайсы", callback_data="main:price_files"),
             InlineKeyboardButton(text="📊 Изменения", callback_data="main:price_reports"),
@@ -3095,6 +3101,8 @@ def build_backup_archive(archive_path: Path) -> None:
             activity_database_instance.backup_to(activity_copy)
         contracts_copy = temp_dir / "contracts.sqlite3"
         backup_existing_sqlite(archived_data_path("CONTRACTS_DB", "contracts.sqlite3"), contracts_copy)
+        salary_copy = temp_dir / "salary.sqlite3"
+        backup_existing_sqlite(BASE_DIR / "data" / "salary.sqlite3", salary_copy)
         metadata = temp_dir / "README.txt"
         metadata.write_text(
             "Резервная копия Ural Vape Regions Bot\n"
@@ -3106,12 +3114,15 @@ def build_backup_archive(archive_path: Path) -> None:
             "crm.sqlite3 — задачи, список обзвона и журнал действий CRM\n"
             "customer_activity.sqlite3 — локальный реестр отгрузок и недельных отчётов\n"
             "contracts.sqlite3 — реестр сформированных договоров\n"
+            "salary.sqlite3 — планы, ставки, снимки зарплаты и журнал изменений\n"
             "contracts/ — сформированные договоры\n"
             "price_files/ — последний исходный общий прайс\n",
             encoding="utf-8",
         )
         with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.write(database_copy, database_copy.name)
+            if salary_copy.exists():
+                archive.write(salary_copy, salary_copy.name)
             archive.write(excel_copy, excel_copy.name)
             if prices_copy.exists():
                 archive.write(prices_copy, prices_copy.name)
@@ -5672,11 +5683,22 @@ async def main() -> None:
             retry_delay = min(retry_delay * 2, 30)
     monitor_task = asyncio.create_task(order_status_monitor(bot))
     activity_task = asyncio.create_task(customer_activity_monitor(bot))
+    salary_runner = None
     try:
+        if os.getenv("SALARY_WEB_URL", "").strip():
+            from salary_web import start_salary_web
+            salary_runner = await start_salary_web(
+                materials_db, token, os.getenv("MOYSKLAD_TOKEN", "").strip(),
+                bonus_storage_path, admin_ids, BASE_DIR,
+                os.getenv("SALARY_WEB_HOST", "127.0.0.1"),
+                int(os.getenv("SALARY_WEB_PORT", "8765")),
+            )
         await dispatcher.start_polling(
             bot, allowed_updates=dispatcher.resolve_used_update_types()
         )
     finally:
+        if salary_runner:
+            await salary_runner.cleanup()
         monitor_task.cancel()
         activity_task.cancel()
         with suppress(asyncio.CancelledError):

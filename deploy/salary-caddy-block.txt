@@ -1,0 +1,4 @@
+play.mrkt-ludos.ru {
+  encode gzip
+  reverse_proxy 172.21.0.1:8765
+}

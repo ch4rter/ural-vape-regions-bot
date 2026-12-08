@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#18283d"><title>Ural Vape · Моя зарплата</title><link rel="stylesheet" href="/style.css"><script src="https://telegram.org/js/telegram-web-app.js"></script><script defer src="/app.js"></script></head>
+<body><div class="shell"><header><img src="/logo.svg" alt="Ural Vape" width="132" height="42"><span class="brand-note">ЛИЧНЫЙ ДОХОД</span></header>
+<div id="notice" role="status" aria-live="polite" hidden></div>
+<div id="loading" class="loading">Подключаем ваш личный кабинет…</div>
+<main id="app" hidden>
+<div class="toolbar"><div><span class="eyebrow">МЕНЕДЖЕР</span><strong id="manager"></strong></div><label class="month-label"><span class="sr-only">Месяц</span><input id="month" type="month" min="2026-04" max="2099-12"></label></div>
+<label id="owner-label" hidden class="owner-label">Расчёт сотрудника<select id="owner"></select></label>
+<aside class="average"><div><span class="eyebrow">СРЕДНЯЯ ФАКТИЧЕСКАЯ</span><strong id="average">—</strong></div><span id="average-note">Пока нет закрытых месяцев</span></aside>
+<section id="overview" class="view">
+<div class="hero"><span class="eyebrow">РАСЧЁТНАЯ ЗАРПЛАТА</span><div id="salary" class="salary">—</div><div class="hero-meta"><span>Гарантия <b>80 000 ₽</b></span><span id="closed-badge"></span></div><div class="meter"><div id="target-bar"></div></div><div class="hero-meta"><b id="target-percent">—</b><span>Цель <b>200 000 ₽</b></span></div><div class="mountains" aria-hidden="true"></div></div>
+<div class="stats"><div><span>Заработано процентами</span><strong id="premium">—</strong></div><div><span>Доплата до гарантии</span><strong id="topup">—</strong></div></div>
+<div class="summary-line"><span>Выручка / план</span><strong id="revenue">—</strong></div>
+<button id="refresh" class="primary wide">Обновить расчёт</button><p class="hint centered" id="updated">Отгрузки ещё не загружены</p>
+<div id="warnings"></div>
+<div class="section-title"><h2>Вклад категорий</h2><button data-tab="categories" class="link">Подробнее</button></div><div id="contributions"></div>
+<div class="actual-box"><div class="section-title"><h2>Фактическая зарплата</h2><span id="actual-value">Не указана</span></div><p id="actual-comment" class="hint">Итог руководителя с дополнительными премиями и штрафами.</p><button id="actual-open" class="secondary wide">Зафиксировать зарплату</button><button id="reopen" class="link wide" hidden>Открыть месяц для пересчёта</button></div>
+<p class="footnote">Расчёт по проведённым отгрузкам. Налоги не учитываются. Гарантия полная даже за неполный месяц.</p>
+</section>
+<section id="categories" class="view" hidden><div class="section-title"><h1>Планы и проценты</h1></div><p class="hint">Введите план и ставку руководителя. Премия начисляется на фактическую выручку независимо от выполнения плана.</p><div class="target-strip"><span>Доход при выполнении планов</span><strong id="plan-income">—</strong></div><p id="target-note" class="hint"></p><form id="settings-form"><div id="category-list"></div><button id="save-settings" class="primary wide" type="submit">Сохранить планы и ставки</button></form></section>
+<section id="history" class="view" hidden><div class="section-title"><h1>Динамика дохода</h1><select id="range" aria-label="Период истории"><option value="6">6 мес.</option><option value="12">12 мес.</option></select></div><p class="hint">Завершённые месяцы. Пропущенные значения не считаются нулями.</p><div class="chart-box"><h2>План и выручка <small>млн ₽</small></h2><div class="legend"><span><i class="plan"></i>План</span><span><i class="fact"></i>Выручка</span></div><div id="sales-chart"></div></div><div class="chart-box"><h2>Зарплата <small>тыс. ₽</small></h2><div class="legend"><span><i class="fact"></i>Расчётная</span><span><i class="actual"></i>Фактическая</span></div><div id="salary-chart"></div></div><h2>По месяцам</h2><div id="history-list"></div><p class="hint">Чтобы внести прошлую выплату, выберите месяц вверху и нажмите «Зафиксировать зарплату».</p></section>
+<nav aria-label="Разделы"><button data-tab="overview" class="active"><span>◫</span>Обзор</button><button data-tab="categories"><span>≡</span>Категории</button><button data-tab="history"><span>▥</span>История</button></nav>
+</main></div>
+<dialog id="actual-dialog"><form id="actual-form"><h2>Фактическая зарплата</h2><p class="hint">Введите сумму, которую утвердил руководитель. Расчёт месяца сохранится и не изменится при обновлении.</p><label>Сумма, ₽<input id="actual-input" inputmode="decimal" type="text" required maxlength="14" autocomplete="off"></label><label>Комментарий <span class="hint">необязательно</span><textarea id="comment-input" maxlength="1000" rows="3" placeholder="Премии, штрафы или пояснение"></textarea></label><div class="dialog-actions"><button type="button" id="actual-cancel" class="secondary">Отмена</button><button type="submit" class="primary">Зафиксировать</button></div></form></dialog>
+</body></html>
