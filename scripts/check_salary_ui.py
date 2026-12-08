@@ -49,14 +49,26 @@ async def main():
                 for width in [320,390,430,900]:
                     await page.set_viewport_size({'width':width,'height':844})
                     for tab in ['overview','categories','history']:
-                        await page.locator(f'nav [data-tab="{tab}"]').click()
+                        await page.locator(f'.salary-tabs [data-tab="{tab}"]').click()
                         assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth'),(width,tab)
                 await page.set_viewport_size({'width':390,'height':844})
-                await page.locator('nav [data-tab="categories"]').click()
+                assert await page.locator('nav button').count()==1
+                await page.locator('.salary-tabs [data-tab="overview"]').click()
+                overview=await page.locator('#overview').inner_text()
+                assert all(text not in overview.lower() for text in ['цель','гаранти','до цели'])
+                await page.locator('#month-next').click()
+                year,month_number=map(int,month.split('-'))
+                next_month=f'{year+month_number//12:04d}-{month_number%12+1:02d}'
+                await expect(page.locator('#month')).to_have_value(next_month)
+                await expect(page.locator('#salary')).to_have_text('80\u00a0000 ₽')
+                await page.locator('#month-prev').click()
+                await expect(page.locator('#month')).to_have_value(month)
+                await expect(page.locator('#salary')).to_have_text('158\u00a0000 ₽')
+                await page.locator('.salary-tabs [data-tab="categories"]').click()
                 await page.locator('.rate-input').first.fill('5')
                 await page.locator('#save-settings').click()
                 await expect(page.locator('#notice')).to_contain_text('сохранены')
-                await page.locator('nav [data-tab="overview"]').click()
+                await page.locator('#salary-home').click()
                 assert '173' in await page.locator('#salary').inner_text()
                 await page.locator('#actual-open').click()
                 await page.locator('#actual-input').fill('170000')
@@ -65,7 +77,7 @@ async def main():
                 assert await page.locator('#refresh').is_disabled()
                 out=base/'output'/'salary-tma';out.mkdir(parents=True,exist_ok=True)
                 for tab in ['overview','categories','history']:
-                    await page.locator(f'nav [data-tab="{tab}"]').click()
+                    await page.locator(f'.salary-tabs [data-tab="{tab}"]').click()
                     await page.screenshot(path=str(out/f'{tab}.png'),full_page=True)
                 assert not errors,errors
                 await browser.close()

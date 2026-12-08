@@ -20,21 +20,21 @@ function context() { return {owner:state.owner, month:state.month, version:state
 function tab(name) {
   activeTab=name;
   for (const section of document.querySelectorAll('.view')) section.hidden=section.id!==name;
-  for (const button of document.querySelectorAll('nav button')) button.classList.toggle('active',button.dataset.tab===name);
+  for (const button of document.querySelectorAll('.salary-tabs button')) {button.classList.toggle('active',button.dataset.tab===name);button.setAttribute('aria-pressed',String(button.dataset.tab===name));}
   tg?.BackButton?.[name==='overview'?'hide':'show']();
   if (name==='history') renderHistory();
 }
 document.querySelectorAll('[data-tab]').forEach(button=>button.addEventListener('click',()=>tab(button.dataset.tab)));
+$('salary-home').addEventListener('click',()=>{tab('overview');window.scrollTo(0,0);});
 tg?.BackButton?.onClick(()=>tab('overview'));
 function render() {
   const r=state.result, fetched=Boolean(r.updated_at);
   $('manager').textContent=state.channel;
   $('salary').textContent=fetched?rub(r.salary):'80 000 ₽';
   $('premium').textContent=fetched?rub(r.premium):'—';
-  $('topup').textContent=fetched?rub(r.top_up):'—';
   $('closed-badge').textContent=state.closed?'Зафиксировано':'';
-  $('target-percent').textContent=fetched?fmt(Number(r.premium)/2000)+'% от цели':'Гарантированный минимум';
-  $('target-bar').style.width=fetched?Math.min(100,Number(r.premium)/2000)+'%':'0%';
+  $('closed-badge').hidden=!state.closed;
+  monthButtons();
   $('revenue').textContent=(fetched?fmt(Number(r.revenue)/1e6):'—')+' / '+fmt(Number(r.plan_total)/1e6)+' млн ₽';
   $('updated').textContent=state.refreshing?'Загружаем отгрузки. Можно продолжать работу…':fetched?'Обновлено '+new Date(r.updated_at).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})+' МСК':'Отгрузки ещё не загружены. Нажмите «Обновить расчёт».';
   $('refresh').disabled=state.closed || state.refreshing || !state.classification;
@@ -104,7 +104,7 @@ $('settings-form').addEventListener('submit',async e=>{
 async function loadMonth(quiet=false) {
   const sequence=++loadSequence;
   try { const result=await api('month?owner='+owner+'&month='+$('month').value);if(sequence!==loadSequence)return;state=result;render();if(!result.refreshing) await loadHistory(); }
-  catch(e) {if(sequence===loadSequence)notify(e.message);}
+  catch(e) {if(sequence===loadSequence){if(state)$('month').value=state.month;monthButtons();notify(e.message);}}
 }
 async function loadHistory() { const target=owner;const result=await api('history?owner='+target);if(target!==owner)return;historyRows=result.rows;renderHistory(); }
 function renderHistory() {
@@ -135,8 +135,26 @@ function chart(rows,a,b,unit,guarantee) {
   return svg+'</svg>';
 }
 $('range').addEventListener('change',renderHistory);
-$('history-list').addEventListener('click',async e=>{const b=e.target.closest('[data-month]');if(!b)return;if(dirty&&!confirm('Перейти без сохранения изменений?'))return;dirty=false;$('month').value=b.dataset.month;tab('overview');await loadMonth();window.scrollTo(0,0);});
-$('month').addEventListener('change',async()=>{if(!$('month').value){$('month').value=state.month;return;}if(dirty&&!confirm('Перейти без сохранения изменений?')){$('month').value=state.month;return;}dirty=false;clearTimeout(poll);await loadMonth();});
+function monthButtons() {
+  const input=$('month');
+  $('month-prev').disabled=input.value<=input.min;
+  $('month-next').disabled=input.value>=input.max;
+}
+async function selectMonth(value) {
+  const input=$('month');
+  if(!/^20\d{2}-(0[1-9]|1[0-2])$/.test(value)||value<input.min||value>input.max){input.value=state.month;monthButtons();return false;}
+  if(dirty&&!confirm('Перейти без сохранения изменений?')){input.value=state.month;return false;}
+  dirty=false;tg?.disableClosingConfirmation?.();clearTimeout(poll);input.value=value;monthButtons();await loadMonth();return true;
+}
+function shiftMonth(delta) {
+  const [year,month]=$('month').value.split('-').map(Number);
+  const date=new Date(year,month-1+delta,1);
+  return selectMonth(date.getFullYear()+'-'+String(date.getMonth()+1).padStart(2,'0'));
+}
+$('month-prev').addEventListener('click',()=>shiftMonth(-1));
+$('month-next').addEventListener('click',()=>shiftMonth(1));
+$('history-list').addEventListener('click',async e=>{const b=e.target.closest('[data-month]');if(b&&await selectMonth(b.dataset.month)){tab('overview');window.scrollTo(0,0);}});
+$('month').addEventListener('change',()=>selectMonth($('month').value));
 $('owner').addEventListener('change',async()=>{if(dirty&&!confirm('Перейти без сохранения изменений?')){$('owner').value=owner;return;}owner=Number($('owner').value);dirty=false;clearTimeout(poll);await loadMonth();});
 $('refresh').addEventListener('click',async()=>{clearNotice();$('refresh').disabled=true;try{state=await api('refresh',context());render();}catch(e){notify(e.message);$('refresh').disabled=false;}});
 $('actual-open').addEventListener('click',()=>{if(dirty){notify('Сначала сохраните планы и ставки.');return;}$('actual-input').value=state.actual ?? '';$('comment-input').value=state.comment;$('actual-dialog').showModal();});
